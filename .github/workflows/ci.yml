@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  plugin-and-relay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build and validate Zotero XPI
+        run: python plugin/build.py
+
+      - name: Run plugin VM tests
+        run: node tests/test_bridge_vm.js
+
+      - name: Run relay worker tests
+        run: node tests/test_relay.mjs
+
+  mcp-server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Lint with ruff
+        run: uvx ruff check mcp-server/src mcp-server/tests
+
+      - name: Install dependencies and run tests
+        working-directory: mcp-server
+        run: |
+          uv sync --frozen
+          uv run --with pytest pytest -v tests

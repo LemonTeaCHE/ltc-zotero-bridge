@@ -60,7 +60,7 @@ def validate_manifest(manifest: dict) -> list[str]:
             errors.append(f"applications.zotero.{field} not provided (required by Zotero manifest validation)")
 
     pid = zotero_app.get("id") or manifest.get("id")
-    if pid != "zotero-bridge@zotero-agent":
+    if pid != "zotero-bridge@ltc-zotero-bridge":
         errors.append(f"unexpected plugin id: {pid}")
     for candidate in {zotero_app.get("id"), manifest.get("id")} - {None}:
         if not EXTENSION_ID_RE.match(str(candidate)):
@@ -69,6 +69,28 @@ def validate_manifest(manifest: dict) -> list[str]:
     smin = zotero_app.get("strict_min_version")
     if smin and "*" in str(smin).split("."):
         errors.append("strict_min_version may not contain '*'")
+
+    for label, url_val in (
+        ("homepage_url", manifest.get("homepage_url")),
+        ("applications.zotero.update_url", zotero_app.get("update_url")),
+    ):
+        if url_val and "example.com" in str(url_val).lower():
+            errors.append(f"{label} still contains placeholder example.com: {url_val}")
+
+    updates_path = PROJECT_ROOT / "updates.json"
+    if updates_path.is_file():
+        try:
+            updates_doc = json.loads(updates_path.read_text(encoding="utf-8"))
+            addon_entry = (updates_doc.get("addons") or {}).get(pid)
+            if not addon_entry or not addon_entry.get("updates"):
+                errors.append(f"updates.json missing addons['{pid}'].updates entry")
+            elif addon_entry["updates"][-1].get("version") != manifest.get("version"):
+                errors.append(
+                    f"updates.json latest version ({addon_entry['updates'][-1].get('version')}) "
+                    f"does not match manifest.json ({manifest.get('version')})"
+                )
+        except (OSError, ValueError) as e:
+            errors.append(f"updates.json invalid: {e}")
     return errors
 
 

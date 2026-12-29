@@ -10,17 +10,29 @@ var ZoteroBridge = (() => {
 
   const PREF_BRANCH = "extensions.zotero-bridge.";
   const PANE_TOPIC = "zotero-bridge:prefpane";
-  const PANE_ELEMENT_ID = "zotero-bridge-prefs";
+  const HEALTH_URL = "http://127.0.0.1:23119/zotero-bridge/health";
+
   const MAX_PAGE_TEXT_CHARS = 8192;
   const MAX_CACHE_TEXT_CHARS = 16000;
   const MAX_CACHE_PAGES = 50;
+  const MAX_ANNOTATION_CACHE = 200;
   const MAX_SELECTION_RECORDS = 50;
   const SELECTION_TTL_MS = 5 * 60 * 1000;
-  const CJK_RE = /\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul}/u;
   const PUSH_DEBOUNCE_MS = 500;
   const POLL_INTERVAL_MS = 900;
+  const PUSH_TIMEOUT_MS = 8000;
   const MAX_SELECTIONS = 5;
-  const HEALTH_URL = "http://127.0.0.1:23119/zotero-bridge/health";
+
+  const MAX_NAVIGATE_BODY_BYTES = 16 * 1024;
+  const MAX_NOTE_BODY_BYTES = 12 * 1024 * 1024;
+  const MAX_NOTE_IMAGES = 20;
+  const MAX_SINGLE_IMAGE_BYTES = 5 * 1024 * 1024;
+  const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+  const CJK_RE = /\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}|\p{Script=Hangul}/u;
+  const ALNUM_RE = /[\p{L}\p{N}]/u;
+  const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i;
+
   const ENDPOINT_PATHS = [
     "/zotero-bridge/health",
     "/zotero-bridge/context",
@@ -31,6 +43,15 @@ var ZoteroBridge = (() => {
   const PLATFORM = Zotero.isMac ? "mac" : Zotero.isWin ? "win" : "linux";
   const DEFAULT_DEVICE_NAME = PLATFORM === "mac" ? "Mac" : PLATFORM === "win" ? "Windows" : "Linux";
 
+  function debugLog(context, err) {
+    try {
+      const msg = err ? `${context}: ${err?.message || err}` : context;
+      Zotero.debug(`[ZoteroBridge] ${msg}`);
+    } catch {
+      // Zotero.debug itself unavailable during teardown.
+    }
+  }
+
   function prefGet(name) {
     const val = Zotero.Prefs.get(PREF_BRANCH + name, true);
     return typeof val === "string" ? val : val == null ? "" : String(val);
@@ -38,6 +59,38 @@ var ZoteroBridge = (() => {
 
   function prefSet(name, value) {
     Zotero.Prefs.set(PREF_BRANCH + name, String(value ?? ""), true);
+  }
+
+  function normalizeToken(raw) {
+    return String(raw ?? "")
+      .trim()
+      .replace(/^bearer\s+/i, "")
+      .trim();
+  }
+
+  function normalizePrefValue(name, raw) {
+    if (name === "remoteToken") return normalizeToken(raw);
+    return String(raw ?? "").trim();
+  }
+
+  function validatePushUrl(rawUrl) {
+    const s = String(rawUrl ?? "").trim();
+    if (!s) return { ok: true, url: "" };
+    if (!/^https?:\/\/[^\s]+$/i.test(s)) {
+      return { ok: false, error: "Remote push URL must start with http:// or https://" };
+    }
+    try {
+      const u = new URL(s);
+      if (u.protocol !== "http:" && u.protocol !== "https:") {
+        return { ok: false, error: "Remote push URL must use http:// or https://" };
+      }
+      if (!u.hostname) {
+        return { ok: false, error: "Remote push URL is missing a hostname" };
+      }
+      return { ok: true, url: s };
+    } catch {
+      return { ok: false, error: "Remote push URL is not a valid URL" };
+    }
   }
 
   function deviceName() {
@@ -48,6 +101,7 @@ var ZoteroBridge = (() => {
     try {
       return Zotero.getMainWindow() || null;
     } catch (e) {
+      debugLog("getMainWindow failed", e);
       return null;
     }
   }
@@ -68,6 +122,7 @@ var ZoteroBridge = (() => {
     try {
       return (item.firstCreator || "").replace(/[\u200e\u200f\u2066-\u2069]/g, "");
     } catch (e) {
+      debugLog("firstCreator failed", e);
       return "";
     }
   }
@@ -77,6 +132,7 @@ var ZoteroBridge = (() => {
       const m = String(item.getField("date", true, true) || "").match(/\b(1[5-9]\d{2}|20\d{2}|21\d{2})\b/);
       return m ? m[1] : "";
     } catch (e) {
+      debugLog("itemYear failed", e);
       return "";
     }
   }
@@ -85,12 +141,16 @@ var ZoteroBridge = (() => {
     try {
       const ck = item.getField("citationKey", true, true);
       if (ck) return String(ck);
-    } catch (e) {}
+    } catch {
+      // Field may not exist on older Zotero schemas without Better BibTeX.
+    }
     try {
       const extra = String(item.getField("extra") || "");
       const m = extra.match(/(?:^|\n)Citation Key:\s*(\S+)/i);
       if (m) return m[1];
-    } catch (e) {}
+    } catch (e) {
+      debugLog("itemCitekey extra read failed", e);
+    }
     return "";
   }
 
@@ -98,13 +158,126 @@ var ZoteroBridge = (() => {
     try {
       return item.getDisplayTitle ? item.getDisplayTitle() : item.getField("title") || "";
     } catch (e) {
+      debugLog("displayTitle failed", e);
       return "";
     }
   }
 
-  // ---- Quote matching (ported cleanly from zotero-agent's proven character-stream matcher) ----
+  /**
+   * Sanitize PDF pageLabel. Rejects empty, dash-only ("-", "–", "—"), or non-alphanumeric
+   * placeholders observed when PDF /PageLabels are missing/broken, falling back to
+   * view._pageLabels[pageIndex] or 1-based page number.
+   */
+  function sanitizePageLabel(rawLabel, pageIndex, viewPageLabels) {
+    const candidates = [rawLabel];
+    if (Number.isInteger(pageIndex) && viewPageLabels && pageIndex >= 0 && pageIndex < viewPageLabels.length) {
+      candidates.push(viewPageLabels[pageIndex]);
+    }
+    for (const cand of candidates) {
+      if (cand == null) continue;
+      const trimmed = String(cand).replace(/[\u0000-\u001f\u007f]/g, "").trim();
+      if (trimmed && trimmed.length <= 32 && ALNUM_RE.test(trimmed)) {
+        return trimmed;
+      }
+    }
+    return Number.isInteger(pageIndex) && pageIndex >= 0 ? String(pageIndex + 1) : null;
+  }
 
-  function normalizeToken(str) {
+  // ---- Local HTTP Request Security Guards ----
+
+  function readHeader(headers, name) {
+    if (!headers || typeof headers !== "object") return "";
+    const lower = name.toLowerCase();
+    if (typeof headers.get === "function") {
+      try {
+        const v = headers.get(lower) ?? headers.get(name);
+        return v == null ? "" : String(v);
+      } catch {
+        return "";
+      }
+    }
+    if (lower in headers && headers[lower] != null) return String(headers[lower]);
+    if (name in headers && headers[name] != null) return String(headers[name]);
+    for (const k of Object.keys(headers)) {
+      if (k.toLowerCase() === lower && headers[k] != null) return String(headers[k]);
+    }
+    return "";
+  }
+
+  function validateLocalRequest(req) {
+    const headers = req?.headers;
+    if (!headers) return { ok: true };
+
+    const origin = readHeader(headers, "origin").trim();
+    if (origin) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Forbidden: cross-origin browser requests are not allowed",
+      };
+    }
+
+    const secFetchSite = readHeader(headers, "sec-fetch-site").trim().toLowerCase();
+    if (secFetchSite && secFetchSite !== "none") {
+      return {
+        ok: false,
+        status: 403,
+        error: "Forbidden: browser web-content requests are not allowed",
+      };
+    }
+
+    const host = readHeader(headers, "host").trim();
+    if (host && !LOOPBACK_HOST_RE.test(host)) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Forbidden: non-loopback Host header",
+      };
+    }
+
+    return { ok: true };
+  }
+
+  function payloadTooLargeStatus() {
+    // Zotero.Server.responseCodes omits 413 in Zotero 11, which would emit "HTTP/1.0 413 undefined".
+    return Zotero.Server?.responseCodes?.[413] ? 413 : 400;
+  }
+
+  function checkBodySize(headers, data, maxBytes) {
+    const clRaw = readHeader(headers, "content-length").trim();
+    if (clRaw) {
+      const cl = Number(clRaw);
+      if (!Number.isFinite(cl) || cl < 0 || cl > maxBytes) {
+        return {
+          ok: false,
+          status: payloadTooLargeStatus(),
+          error: `Payload too large (max ${maxBytes} bytes)`,
+        };
+      }
+    }
+    let measured = 0;
+    if (typeof data === "string") {
+      measured = data.length;
+    } else if (data != null) {
+      try {
+        measured = JSON.stringify(data).length;
+      } catch {
+        return { ok: false, status: 400, error: "Unserializable JSON body" };
+      }
+    }
+    if (measured > maxBytes) {
+      return {
+        ok: false,
+        status: payloadTooLargeStatus(),
+        error: `Payload too large (max ${maxBytes} bytes)`,
+      };
+    }
+    return { ok: true };
+  }
+
+  // ---- Quote Matching ----
+
+  function normalizeQuoteToken(str) {
     return String(str || "")
       .normalize("NFKD")
       .toLowerCase()
@@ -118,7 +291,7 @@ var ZoteroBridge = (() => {
     for (let i = 0; i < chars.length; i++) {
       const ch = chars[i];
       if (!ch || ch.ignorable) continue;
-      const piece = normalizeToken(ch.c || "");
+      const piece = normalizeQuoteToken(ch.c || "");
       if (!piece) continue;
       parts.push(piece);
       for (let k = 0; k < piece.length; k++) charIndices.push(i);
@@ -127,7 +300,7 @@ var ZoteroBridge = (() => {
     if (!haystack) return null;
 
     const quoteStr = String(quote || "");
-    const words = quoteStr.split(/\s+/).filter((w) => normalizeToken(w));
+    const words = quoteStr.split(/\s+/).filter((w) => normalizeQuoteToken(w));
     const attempts = [
       words.join(""),
       words.slice(0, 12).join(""),
@@ -138,7 +311,7 @@ var ZoteroBridge = (() => {
     ];
     const seen = new Set();
     for (const raw of attempts) {
-      const needle = normalizeToken(raw);
+      const needle = normalizeQuoteToken(raw);
       const minLen = CJK_RE.test(raw) || CJK_RE.test(needle) ? 4 : 6;
       if (needle.length < minLen || seen.has(needle)) continue;
       seen.add(needle);
@@ -149,7 +322,12 @@ var ZoteroBridge = (() => {
   }
 
   function normalizeRect(rect) {
-    return [Math.min(rect[0], rect[2]), Math.min(rect[1], rect[3]), Math.max(rect[0], rect[2]), Math.max(rect[1], rect[3])];
+    return [
+      Math.min(rect[0], rect[2]),
+      Math.min(rect[1], rect[3]),
+      Math.max(rect[0], rect[2]),
+      Math.max(rect[1], rect[3]),
+    ];
   }
 
   function charRangeToRects(chars, start, end) {
@@ -213,7 +391,7 @@ var ZoteroBridge = (() => {
     return out;
   }
 
-  // ---- Minimal Markdown / HTML handling for notes ----
+  // ---- Markdown & HTML Sanitization for Notes ----
 
   function escapeHtml(s) {
     return String(s ?? "")
@@ -223,12 +401,106 @@ var ZoteroBridge = (() => {
       .replace(/"/g, "&quot;");
   }
 
+  function decodeHtmlEntities(str) {
+    return String(str || "")
+      .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
+        const cp = parseInt(hex, 16);
+        return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      })
+      .replace(/&#(\d+);?/g, (_, dec) => {
+        const cp = parseInt(dec, 10);
+        return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+      })
+      .replace(/&colon;?/gi, ":")
+      .replace(/&tab;?/gi, "\t")
+      .replace(/&newline;?/gi, "\n")
+      .replace(/&amp;/gi, "&")
+      .replace(/&quot;/gi, '"')
+      .replace(/&apos;/gi, "'");
+  }
+
+  function isSafeHref(raw) {
+    const decoded = decodeHtmlEntities(raw).replace(/[\u0000-\u0020\u007f]+/g, "");
+    if (!decoded) return false;
+    if (decoded.startsWith("#")) return true;
+    return /^(?:https?:|zotero:|mailto:)/i.test(decoded);
+  }
+
+  function isSafeSrc(raw) {
+    const decoded = decodeHtmlEntities(raw).replace(/[\u0000-\u0020\u007f]+/g, "");
+    return /^https?:/i.test(decoded);
+  }
+
   function sanitizeNoteHtml(html) {
-    return String(html || "")
-      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
-      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
-      .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-      .replace(/javascript:/gi, "");
+    let out = String(html || "");
+    // Remove HTML comments
+    out = out.replace(/<!--[\s\S]*?-->/g, "");
+    // Remove dangerous paired blocks (and any unclosed trailing instances)
+    const blockTags =
+      "script|style|iframe|object|embed|applet|form|svg|math|template|noscript|head|title";
+    const pairedRe = new RegExp(`<(${blockTags})\\b[^>]*>[\\s\\S]*?<\\/\\1\\s*>`, "gi");
+    const openRe = new RegExp(`<\\/?(?:${blockTags})\\b[^>]*>`, "gi");
+    let prev;
+    do {
+      prev = out;
+      out = out.replace(pairedRe, "").replace(openRe, "");
+    } while (out !== prev);
+
+    // Remove dangerous void/control elements
+    out = out.replace(/<\/?(?:meta|link|base|input|button|select|textarea)\b[^>]*>/gi, "");
+
+    // Strip event-handler attributes (on*) and srcdoc inside tags (handles `/` or whitespace delimiters)
+    out = out.replace(/<([a-z][a-z0-9:-]*)\b([^>]*)>/gi, (full, tag, rawAttrs) => {
+      let attrs = rawAttrs;
+      let prevAttrs;
+      do {
+        prevAttrs = attrs;
+        attrs = attrs.replace(/([\s/])on[a-z0-9_-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, "$1");
+        attrs = attrs.replace(/([\s/])on[a-z0-9_-]*(?=[\s/>]|$)/gi, "$1");
+        attrs = attrs.replace(/([\s/])srcdoc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)/gi, "$1");
+      } while (attrs !== prevAttrs);
+
+      // Validate href / xlink:href / action / formaction
+      attrs = attrs.replace(
+        /([\s/])((?:xlink:)?href|action|formaction)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))/gi,
+        (m, sep, attrName, dq, sq, bare) => {
+          const val = dq ?? sq ?? bare ?? "";
+          if (attrName.toLowerCase().endsWith("href") && isSafeHref(val)) {
+            return `${sep}${attrName}="${escapeHtml(decodeHtmlEntities(val).trim())}"`;
+          }
+          return sep;
+        }
+      );
+
+      // Validate src
+      attrs = attrs.replace(
+        /([\s/])src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))/gi,
+        (m, sep, dq, sq, bare) => {
+          const val = dq ?? sq ?? bare ?? "";
+          if (isSafeSrc(val)) {
+            return `${sep}src="${escapeHtml(decodeHtmlEntities(val).trim())}"`;
+          }
+          return sep;
+        }
+      );
+
+      // Strip dangerous CSS constructs inside style attributes
+      attrs = attrs.replace(
+        /([\s/])style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi,
+        (m, sep, dq, sq) => {
+          const val = dq ?? sq ?? "";
+          const decoded = decodeHtmlEntities(val);
+          if (/(?:expression\s*\(|javascript:|vbscript:|-moz-binding|@import|behavior\s*:)/i.test(decoded)) {
+            return sep;
+          }
+          return `${sep}style="${escapeHtml(val)}"`;
+        }
+      );
+
+      return `<${tag}${attrs}>`;
+    });
+
+    return out;
   }
 
   function inlineMarkdown(text) {
@@ -239,8 +511,8 @@ var ZoteroBridge = (() => {
       return `\u0000CODE${codeSpans.length - 1}\u0000`;
     });
     s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (m, label, href) => {
-      const cleanHref = String(href).replace(/&amp;/g, "&");
-      if (!/^(https?:|zotero:)/i.test(cleanHref)) return label;
+      const cleanHref = decodeHtmlEntities(href).trim();
+      if (!/^(?:https?:|zotero:|mailto:)/i.test(cleanHref)) return label;
       return `<a href="${escapeHtml(cleanHref)}">${label}</a>`;
     });
     s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
@@ -287,7 +559,7 @@ var ZoteroBridge = (() => {
   function markdownToHtml(md) {
     const lines = String(md || "").replace(/\r\n?/g, "\n").split("\n");
     const out = [];
-    let inCode = false;
+    let fenceChar = null;
     let codeBuf = [];
     let listType = null;
 
@@ -300,18 +572,22 @@ var ZoteroBridge = (() => {
 
     for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
       const line = lines[lineIdx];
-      if (/^\s*```/.test(line)) {
-        if (inCode) {
+      const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+      if (fenceMatch) {
+        const ch = fenceMatch[1][0];
+        if (fenceChar === ch) {
           out.push(`<pre>${escapeHtml(codeBuf.join("\n"))}</pre>`);
           codeBuf = [];
-          inCode = false;
-        } else {
-          closeList();
-          inCode = true;
+          fenceChar = null;
+          continue;
         }
-        continue;
+        if (!fenceChar) {
+          closeList();
+          fenceChar = ch;
+          continue;
+        }
       }
-      if (inCode) {
+      if (fenceChar) {
         codeBuf.push(line);
         continue;
       }
@@ -347,7 +623,7 @@ var ZoteroBridge = (() => {
         const rows = [];
         while (lineIdx < lines.length) {
           const l = lines[lineIdx];
-          if (!l.trim() || l.indexOf("|") === -1 || /^\s*```/.test(l)) break;
+          if (!l.trim() || l.indexOf("|") === -1 || /^\s*(?:```|~~~)/.test(l)) break;
           rows.push(splitTableRow(l));
           lineIdx++;
         }
@@ -407,7 +683,7 @@ var ZoteroBridge = (() => {
       closeList();
       out.push(`<p>${inlineMarkdown(line)}</p>`);
     }
-    if (inCode) out.push(`<pre>${escapeHtml(codeBuf.join("\n"))}</pre>`);
+    if (fenceChar) out.push(`<pre>${escapeHtml(codeBuf.join("\n"))}</pre>`);
     closeList();
     return out.join("\n");
   }
@@ -416,21 +692,100 @@ var ZoteroBridge = (() => {
     try {
       const pos = JSON.parse(annotationItem.annotationPosition || "{}");
       if (Number.isInteger(pos.pageIndex)) return pos.pageIndex;
-    } catch (e) {}
+    } catch (e) {
+      debugLog("parsePagePosition failed", e);
+    }
     return null;
   }
 
-  // ---- Plugin class ----
+  // ---- Prefpane Push Status Formatting ----
+
+  function formatPushStatus(res) {
+    if (!res || typeof res !== "object") {
+      return { state: "error", summary: "Push failed — empty response", detail: "" };
+    }
+    if (res.queued) {
+      return { state: "warn", summary: "A push is already in progress — try again in a moment", detail: "" };
+    }
+    const remote = res.results?.remote;
+    const syncFile = res.results?.syncFile;
+
+    if (!remote && !syncFile) {
+      return {
+        state: "warn",
+        summary: res.error || "Configure a Remote push URL or Sync file path first.",
+        detail: "",
+      };
+    }
+
+    const parts = [];
+    const details = [];
+    let state = "ok";
+
+    if (remote) {
+      const msPart = Number.isFinite(remote.latencyMs) ? `, ${remote.latencyMs} ms` : "";
+      if (remote.ok) {
+        parts.push(`Connected (${remote.status} OK${msPart})`);
+      } else {
+        state = "error";
+        const st = remote.status;
+        if (st === 401) {
+          parts.push("401 Unauthorized — check Remote Bearer token");
+          details.push("Copy the exact token from the receiver's ~/.zotero-bridge/token file (whitespace and leading 'Bearer ' are stripped automatically).");
+        } else if (st === 403) {
+          parts.push("403 Forbidden — receiver rejected the request");
+        } else if (st === 404) {
+          parts.push("404 Not Found — check Remote push URL path (should end with /context)");
+        } else if (st === 413) {
+          parts.push("413 Payload Too Large — context exceeded receiver size limit");
+        } else if (st === 415) {
+          parts.push("415 Unsupported Media Type — receiver rejected Content-Type");
+        } else if (st >= 500) {
+          parts.push(`Server error (HTTP ${st}) — check receiver or relay logs`);
+        } else if (st) {
+          parts.push(`HTTP ${st} error`);
+        } else {
+          const errStr = String(remote.error || "");
+          if (/abort|timeout|timed out/i.test(errStr)) {
+            parts.push("Connection timed out — check host, firewall (TCP 23125), or proxy bypass");
+          } else {
+            parts.push("Connection failed — check URL, firewall, or proxy bypass");
+          }
+        }
+        if (remote.url) details.push(`URL: ${remote.url}`);
+        if (remote.detail) details.push(`Response: ${remote.detail}`);
+        if (remote.error) details.push(`Error: ${remote.error}`);
+      }
+    }
+
+    if (syncFile && !syncFile.skipped) {
+      if (syncFile.ok) {
+        parts.push(remote ? "Sync file written" : `Sync file written (${syncFile.path})`);
+      } else {
+        state = "error";
+        parts.push(`Sync file failed — ${syncFile.error || "write error"}`);
+        if (syncFile.path) details.push(`Sync path: ${syncFile.path}`);
+      }
+    }
+
+    return {
+      state,
+      summary: parts.join(" · "),
+      detail: details.join("\n"),
+    };
+  }
+
+  // ---- Plugin Bridge Controller ----
 
   class Bridge {
     constructor(init) {
       this.id = init.id;
-      this.version = init.version || "0.3.1";
+      this.version = init.version || "0.4.0";
       this.rootURI = init.rootURI || "";
-      this.windows = new Map(); // window -> { treeListeners, interactionListeners, origLoadURI, wrappedLoadURI }
-      this.selections = new Map(); // reader itemID -> { text, pageIndex, pageLabel, updatedAtMs }
-      this.pageTextCache = new Map(); // `${itemID}:${pageIndex}` -> string (LRU, max 50)
-      this.annotationCountCache = new Map(); // `${itemID}:${annCount}:${pageIndex}` -> count
+      this.windows = new Map();
+      this.selections = new Map();
+      this.pageTextCache = new Map();
+      this.annotationCountCache = new Map();
       this.lastSig = "";
       this.lastSelectionUpdateMs = 0;
       this.notifierID = null;
@@ -457,6 +812,7 @@ var ZoteroBridge = (() => {
       try {
         return Boolean(prefGet("remotePushUrl").trim() || prefGet("syncFilePath").trim());
       } catch (e) {
+        debugLog("hasRemoteTarget failed", e);
         return false;
       }
     }
@@ -494,12 +850,16 @@ var ZoteroBridge = (() => {
       if (this.notifierID) {
         try {
           Zotero.Notifier.unregisterObserver(this.notifierID);
-        } catch (e) {}
+        } catch (e) {
+          debugLog("unregisterObserver failed", e);
+        }
         this.notifierID = null;
       }
       try {
         Zotero.Reader.unregisterEventListener("renderTextSelectionPopup", this.onPopup);
-      } catch (e) {}
+      } catch (e) {
+        debugLog("unregisterEventListener failed", e);
+      }
       this.stopPolling();
       this.pollWin = null;
       this.clearPushTimer();
@@ -511,24 +871,32 @@ var ZoteroBridge = (() => {
         try {
           ext.doAction = orig;
           delete ext.__zoteroBridgeWrapped;
-        } catch (e) {}
+        } catch (e) {
+          debugLog("restore protocol handler failed", e);
+        }
       }
       if (this.paneObserver) {
         try {
           Services.obs.removeObserver(this.paneObserver, PANE_TOPIC);
-        } catch (e) {}
+        } catch (e) {
+          debugLog("removeObserver failed", e);
+        }
         this.paneObserver = null;
       }
       for (const fn of Array.from(this.paneCleanups)) {
         try {
           fn();
-        } catch (e) {}
+        } catch (e) {
+          debugLog("prefpane cleanup failed", e);
+        }
       }
       this.paneCleanups.clear();
       try {
         const res = Zotero.PreferencePanes.unregister?.("zotero-bridge-prefpane");
-        if (res && typeof res.catch === "function") res.catch(() => {});
-      } catch (e) {}
+        if (res && typeof res.catch === "function") res.catch((e) => debugLog("unregister prefpane rejected", e));
+      } catch (e) {
+        debugLog("unregister prefpane failed", e);
+      }
       for (const p of ENDPOINT_PATHS) {
         if (Zotero.Server.Endpoints[p] && Zotero.Server.Endpoints[p].__zoteroBridge) {
           delete Zotero.Server.Endpoints[p];
@@ -551,9 +919,12 @@ var ZoteroBridge = (() => {
               this.lastSig = sig;
               this.onContextSignal(false, sig);
             }
-          } catch (e) {}
+          } catch (e) {
+            debugLog("poll tick failed", e);
+          }
         }, POLL_INTERVAL_MS);
       } catch (e) {
+        debugLog("startPollingOn failed", e);
         this.pollTimer = null;
         this.pollWin = null;
       }
@@ -563,7 +934,9 @@ var ZoteroBridge = (() => {
       if (this.pollTimer !== null) {
         try {
           if (this.pollWin) this.pollWin.clearInterval(this.pollTimer);
-        } catch (e) {}
+        } catch (e) {
+          debugLog("clearInterval failed", e);
+        }
       }
       this.pollTimer = null;
       this.pollWin = null;
@@ -617,9 +990,13 @@ var ZoteroBridge = (() => {
           interactionListeners.push(() => {
             try {
               win.removeEventListener(type, onInteract, false);
-            } catch (e) {}
+            } catch (e) {
+              debugLog(`removeEventListener(${type}) failed`, e);
+            }
           });
-        } catch (e) {}
+        } catch (e) {
+          debugLog(`addEventListener(${type}) failed`, e);
+        }
       }
 
       let origLoadURI = null;
@@ -652,26 +1029,34 @@ var ZoteroBridge = (() => {
       for (const off of (rec.interactionListeners || []).splice(0)) {
         try {
           off();
-        } catch (e) {}
+        } catch (e) {
+          debugLog("interaction listener cleanup failed", e);
+        }
       }
       for (const off of rec.treeListeners.splice(0)) {
         try {
           off();
-        } catch (e) {}
+        } catch (e) {
+          debugLog("tree listener cleanup failed", e);
+        }
       }
       if (rec.origLoadURI && win.ZoteroPane) {
         try {
           if (!rec.wrappedLoadURI || win.ZoteroPane.loadURI === rec.wrappedLoadURI) {
             win.ZoteroPane.loadURI = rec.origLoadURI;
           }
-        } catch (e) {}
+        } catch (e) {
+          debugLog("restore loadURI failed", e);
+        }
       }
       this.windows.delete(win);
       if (this.pollWin === win) this.stopPolling();
       if (!this.shuttingDown && this.hasRemoteTarget()) {
         try {
           this.syncPollingState();
-        } catch (e) {}
+        } catch (e) {
+          debugLog("syncPollingState after unload failed", e);
+        }
       }
     }
 
@@ -696,6 +1081,7 @@ var ZoteroBridge = (() => {
         }
         return parts.join("|");
       } catch (e) {
+        debugLog("computeSignature failed", e);
         return "err";
       }
     }
@@ -711,6 +1097,7 @@ var ZoteroBridge = (() => {
         }
         return r && r._item ? r : null;
       } catch (e) {
+        debugLog("getActiveReader failed", e);
         return null;
       }
     }
@@ -722,8 +1109,10 @@ var ZoteroBridge = (() => {
         const text = ann?.text?.trim();
         const item = event.reader?._item;
         if (!text || !item) return;
-        const pageIndex = ann.position?.pageIndex ?? null;
-        const pageLabel = ann.pageLabel ?? (pageIndex != null ? String(pageIndex + 1) : null);
+        const pageIndex = Number.isInteger(ann.position?.pageIndex) ? ann.position.pageIndex : null;
+        const ir = event.reader?._internalReader;
+        const view = ir?._lastView || ir?._primaryView;
+        const pageLabel = sanitizePageLabel(ann.pageLabel ?? event.params?.pageLabel, pageIndex, view?._pageLabels);
         const now = Date.now();
         if (this.selections.has(item.id)) this.selections.delete(item.id);
         this.selections.set(item.id, {
@@ -772,17 +1161,43 @@ var ZoteroBridge = (() => {
 
     registerEndpoints() {
       const self = this;
-      const makeEndpoint = (methods, initFn) => {
+      const jsonReply = (code, body) => [
+        code,
+        { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
+        JSON.stringify(body),
+      ];
+
+      const makeEndpoint = (methods, initFn, { jsonBody = false } = {}) => {
         const Endpoint = function () {
           this.supportedMethods = methods;
-          this.init = initFn;
+          this.allowRequestsFromUnsafeWebContent = false;
+          if (jsonBody) this.supportedDataTypes = ["application/json"];
+          this.init = async (req) => {
+            const guard = validateLocalRequest(req);
+            if (!guard.ok) return jsonReply(guard.status, { ok: false, error: guard.error });
+            return initFn(req);
+          };
         };
         Endpoint.__zoteroBridge = true;
         return Endpoint;
       };
-      const jsonReply = (code, body) => [code, { "Content-Type": "application/json" }, JSON.stringify(body)];
 
-      Zotero.Server.Endpoints["/zotero-bridge/health"] = makeEndpoint(["GET"], async ({ method }) => {
+      const parseJsonObject = (headers, data, maxBytes) => {
+        const sizeCheck = checkBodySize(headers, data, maxBytes);
+        if (!sizeCheck.ok) return { ok: false, status: sizeCheck.status, error: sizeCheck.error };
+        let body;
+        try {
+          body = typeof data === "string" ? JSON.parse(data || "{}") : data ?? {};
+        } catch {
+          return { ok: false, status: 400, error: "Invalid JSON body" };
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return { ok: false, status: 400, error: "Expected JSON object body" };
+        }
+        return { ok: true, body };
+      };
+
+      Zotero.Server.Endpoints["/zotero-bridge/health"] = makeEndpoint(["GET"], async () => {
         return jsonReply(200, {
           ok: true,
           version: self.version,
@@ -797,7 +1212,7 @@ var ZoteroBridge = (() => {
           const getParam = (k) => {
             try {
               return searchParams && typeof searchParams.get === "function" ? searchParams.get(k) : null;
-            } catch (e) {
+            } catch {
               return null;
             }
           };
@@ -813,48 +1228,49 @@ var ZoteroBridge = (() => {
           const ctx = await self.getContext({ includePageText, maxChars });
           return jsonReply(200, ctx);
         } catch (e) {
-          return jsonReply(500, { ok: false, error: String(e?.message || e) });
-        }
-      });
-
-      Zotero.Server.Endpoints["/zotero-bridge/navigate"] = makeEndpoint(["POST"], async ({ data }) => {
-        let body;
-        try {
-          body = typeof data === "string" ? JSON.parse(data || "{}") : data || {};
-        } catch (e) {
-          return jsonReply(400, { ok: false, error: "Invalid JSON body" });
-        }
-        try {
-          const res = await self.navigate(body);
-          return jsonReply(res.ok ? 200 : res.statusCode || 400, res);
-        } catch (e) {
           Zotero.logError(e);
           return jsonReply(500, { ok: false, error: String(e?.message || e) });
         }
       });
 
-      Zotero.Server.Endpoints["/zotero-bridge/note"] = makeEndpoint(["POST"], async ({ data }) => {
-        let body;
-        try {
-          body = typeof data === "string" ? JSON.parse(data || "{}") : data || {};
-        } catch (e) {
-          return jsonReply(400, { ok: false, error: "Invalid JSON body" });
-        }
-        try {
-          const res = await self.createNote(body);
-          return jsonReply(res.ok ? 201 : res.statusCode || 400, res);
-        } catch (e) {
-          Zotero.logError(e);
-          return jsonReply(500, { ok: false, error: String(e?.message || e) });
-        }
-      });
+      Zotero.Server.Endpoints["/zotero-bridge/navigate"] = makeEndpoint(
+        ["POST"],
+        async ({ headers, data }) => {
+          const parsed = parseJsonObject(headers, data, MAX_NAVIGATE_BODY_BYTES);
+          if (!parsed.ok) return jsonReply(parsed.status, { ok: false, error: parsed.error });
+          try {
+            const res = await self.navigate(parsed.body);
+            return jsonReply(res.ok ? 200 : res.statusCode || 400, res);
+          } catch (e) {
+            Zotero.logError(e);
+            return jsonReply(500, { ok: false, error: String(e?.message || e) });
+          }
+        },
+        { jsonBody: true }
+      );
+
+      Zotero.Server.Endpoints["/zotero-bridge/note"] = makeEndpoint(
+        ["POST"],
+        async ({ headers, data }) => {
+          const parsed = parseJsonObject(headers, data, MAX_NOTE_BODY_BYTES);
+          if (!parsed.ok) return jsonReply(parsed.status, { ok: false, error: parsed.error });
+          try {
+            const res = await self.createNote(parsed.body);
+            return jsonReply(res.ok ? 201 : res.statusCode || 400, res);
+          } catch (e) {
+            Zotero.logError(e);
+            return jsonReply(500, { ok: false, error: String(e?.message || e) });
+          }
+        },
+        { jsonBody: true }
+      );
     }
 
     async ensureLocalServer() {
       try {
         const port = Zotero.Server.port;
         if (!port) await Zotero.Server.init();
-      } catch (e) {
+      } catch {
         try {
           await Zotero.Server.init();
         } catch (err) {
@@ -875,8 +1291,6 @@ var ZoteroBridge = (() => {
         ok: true,
         deviceName: deviceName(),
         platform: PLATFORM,
-        updatedAt: localISO(now),
-        updatedAtMs: now,
         activeTabType,
         readerType: null,
         itemKey: null,
@@ -891,22 +1305,35 @@ var ZoteroBridge = (() => {
         currentPageAnnotationCount: 0,
       };
 
+      let selectionStamp = "";
+
       if (activeReader?._item) {
         const att = activeReader._item;
         const parent = att.parentItem || att;
         const ir = activeReader._internalReader;
+        const view = ir?._lastView || ir?._primaryView;
         const rawType = activeReader.type || (att.attachmentContentType === "application/pdf" ? "pdf" : "other");
-        const readerType = rawType === "pdf" ? "pdf" : rawType === "epub" ? "epub" : rawType === "snapshot" || rawType === "html" ? "snapshot" : "other";
+        const readerType =
+          rawType === "pdf"
+            ? "pdf"
+            : rawType === "epub"
+              ? "epub"
+              : rawType === "snapshot" || rawType === "html"
+                ? "snapshot"
+                : "other";
         const stats = ir?._state?.primaryViewStats;
         const pageIndex = readerType === "pdf" && Number.isInteger(stats?.pageIndex) ? stats.pageIndex : null;
-        const pageLabel = stats?.pageLabel != null ? String(stats.pageLabel) : pageIndex !== null ? String(pageIndex + 1) : null;
-        const totalPages = stats?.pagesCount ?? ir?._lastView?._numPages ?? ir?._primaryView?._numPages ?? null;
+        const pageLabel = sanitizePageLabel(stats?.pageLabel, pageIndex, view?._pageLabels);
+        const rawTotal = stats?.pagesCount ?? ir?._lastView?._numPages ?? ir?._primaryView?._numPages ?? null;
+        const totalPages = Number.isInteger(rawTotal) && rawTotal > 0 ? rawTotal : null;
         const libraryID = att.libraryID ?? null;
         let groupID = null;
         if (libraryID != null && libraryID !== Zotero.Libraries.userLibraryID) {
           try {
             groupID = Zotero.Libraries.get(libraryID)?.groupID || null;
-          } catch (e) {}
+          } catch (e) {
+            debugLog("groupID lookup failed", e);
+          }
         }
 
         let annotationCount = 0;
@@ -924,13 +1351,15 @@ var ZoteroBridge = (() => {
                 currentPageAnnotationCount = cached;
               } else {
                 currentPageAnnotationCount = anns.filter((a) => parsePagePosition(a) === pageIndex).length;
-                if (this.annotationCountCache.size >= 200) {
+                if (this.annotationCountCache.size >= MAX_ANNOTATION_CACHE) {
                   this.annotationCountCache.delete(this.annotationCountCache.keys().next().value);
                 }
                 this.annotationCountCache.set(cacheKey, currentPageAnnotationCount);
               }
             }
-          } catch (e) {}
+          } catch (e) {
+            debugLog("annotation count failed", e);
+          }
         }
 
         ctx.readerType = readerType;
@@ -952,17 +1381,19 @@ var ZoteroBridge = (() => {
           const pageChanged = sel.pageIndex !== null && pageIndex !== null && sel.pageIndex !== pageIndex;
           let clearlyCollapsed = false;
           try {
-            const view = ir?._lastView || ir?._primaryView;
             if (view && view._selectionPopup === null && "_selectionPopup" in view) clearlyCollapsed = true;
-            const domSel = typeof view?._iframeWindow?.getSelection === "function" ? view._iframeWindow.getSelection() : null;
+            const domSel =
+              typeof view?._iframeWindow?.getSelection === "function" ? view._iframeWindow.getSelection() : null;
             if (domSel && domSel.isCollapsed === true && !view?._selectionPopup) clearlyCollapsed = true;
-          } catch (e) {}
+          } catch (e) {
+            debugLog("selection collapse probe failed", e);
+          }
           if (age < SELECTION_TTL_MS && !pageChanged && !clearlyCollapsed) {
             ctx.selectionText = sel.text;
             ctx.selectionPageIndex = sel.pageIndex;
-            ctx.selectionPageLabel = sel.pageLabel;
+            ctx.selectionPageLabel = sanitizePageLabel(sel.pageLabel, sel.pageIndex, view?._pageLabels);
             ctx.selectionAgeSeconds = Math.round(age / 1000);
-            ctx.selectionUpdatedAt = localISO(sel.updatedAtMs);
+            selectionStamp = String(sel.updatedAtMs);
           } else if (pageChanged || age >= SELECTION_TTL_MS) {
             this.selections.delete(att.id);
           }
@@ -980,11 +1411,12 @@ var ZoteroBridge = (() => {
                 type: a.annotationType || "highlight",
                 text: a.annotationText || "",
                 comment: a.annotationComment || "",
-                pageLabel: a.annotationPageLabel || (aPageIndex != null ? String(aPageIndex + 1) : ""),
+                pageLabel: sanitizePageLabel(a.annotationPageLabel, aPageIndex, view?._pageLabels) || "",
                 pageIndex: aPageIndex,
                 color: a.annotationColor || "",
               };
             } catch (e) {
+              debugLog("selected annotation read failed", e);
               return null;
             }
           })
@@ -1011,7 +1443,7 @@ var ZoteroBridge = (() => {
                 itemType: (() => {
                   try {
                     return Zotero.ItemTypes.getName(it.itemTypeID);
-                  } catch (e) {
+                  } catch {
                     return String(it.itemTypeID || "");
                   }
                 })(),
@@ -1031,7 +1463,9 @@ var ZoteroBridge = (() => {
             ctx.selectedCollection = { key: colls[0].key, name: colls[0].name, libraryID: colls[0].libraryID };
           }
         }
-      } catch (e) {}
+      } catch (e) {
+        debugLog("library selection read failed", e);
+      }
 
       // Lightweight state signature: silent reader scroll/page changes that never emit
       // window or notifier events are still caught here. Passive re-reads with identical
@@ -1048,14 +1482,16 @@ var ZoteroBridge = (() => {
         }
         selectedItemKeys = (zp?.getSelectedItems?.() || []).map((it) => it.key).join(",");
         selectedCollKey = (zp?.getSelectedCollections?.() || []).map((c) => c.key).join(",");
-      } catch (e) {}
+      } catch (e) {
+        debugLog("signature probe failed", e);
+      }
 
       const observedSig = [
         activeTabType,
         ctx.itemKey || "",
         ctx.attachmentKey || "",
         ctx.pageIndex ?? "",
-        ctx.selectionUpdatedAt || "",
+        selectionStamp,
         selectedAnnKeys,
         selectedItemKeys,
         selectedCollKey,
@@ -1065,13 +1501,9 @@ var ZoteroBridge = (() => {
       }
       this.lastObservedSignature = observedSig;
 
-      const fetchedNow = Date.now();
-      const activityMs = this.lastActivityAtMs || fetchedNow;
+      const activityMs = this.lastActivityAtMs || Date.now();
       ctx.lastActivityAt = localISO(activityMs);
       ctx.lastActivityAtMs = activityMs;
-      ctx.updatedAt = localISO(activityMs);
-      ctx.updatedAtMs = activityMs;
-      ctx.fetchedAt = localISO(fetchedNow);
 
       return ctx;
     }
@@ -1080,14 +1512,14 @@ var ZoteroBridge = (() => {
       const itemID = reader?.itemID || reader?._item?.id;
       const cacheKey = `${itemID}:${pageIndex}`;
       const numMax = Number(maxChars);
-      const sliceCap = maxChars !== undefined && Number.isFinite(numMax)
-        ? Math.min(MAX_CACHE_TEXT_CHARS, Math.max(0, Math.floor(numMax)))
-        : MAX_PAGE_TEXT_CHARS;
+      const sliceCap =
+        maxChars !== undefined && Number.isFinite(numMax)
+          ? Math.min(MAX_CACHE_TEXT_CHARS, Math.max(0, Math.floor(numMax)))
+          : MAX_PAGE_TEXT_CHARS;
       if (sliceCap <= 0) return "";
 
       const cached = this.pageTextCache.get(cacheKey);
       if (cached !== undefined) {
-        // Refresh LRU position
         this.pageTextCache.delete(cacheKey);
         this.pageTextCache.set(cacheKey, cached);
         return cached.slice(0, sliceCap);
@@ -1104,44 +1536,63 @@ var ZoteroBridge = (() => {
             await view._ensureBasicPageData(pageIndex);
           }
           const chars = view._pdfPages?.[pageIndex]?.chars;
-          if (chars && chars.length) {
-            return charsToPlainText(chars, MAX_CACHE_TEXT_CHARS);
+          const full = chars && chars.length ? charsToPlainText(chars, MAX_CACHE_TEXT_CHARS) : "";
+          if (full && !this.shuttingDown) {
+            while (this.pageTextCache.size >= MAX_CACHE_PAGES) {
+              this.pageTextCache.delete(this.pageTextCache.keys().next().value);
+            }
+            this.pageTextCache.set(cacheKey, full);
           }
-          return "";
+          return full;
         })();
         const timeoutPromise = new Promise((resolve) => {
           const setT = w?.setTimeout || setTimeout;
           timerId = setT(() => resolve(""), 700);
         });
         const text = await Promise.race([work, timeoutPromise]);
-        const full = text || "";
-        if (full) {
-          while (this.pageTextCache.size >= MAX_CACHE_PAGES) {
-            this.pageTextCache.delete(this.pageTextCache.keys().next().value);
-          }
-          this.pageTextCache.set(cacheKey, full);
-          return full.slice(0, sliceCap);
-        }
+        if (text) return text.slice(0, sliceCap);
       } catch (e) {
+        debugLog("extractCurrentPageText failed", e);
       } finally {
         if (timerId !== null) {
           try {
             const clearT = w?.clearTimeout || clearTimeout;
             clearT(timerId);
-          } catch (e) {}
+          } catch (e) {
+            debugLog("clearTimeout failed", e);
+          }
         }
       }
       return (this.pageTextCache.get(cacheKey) || "").slice(0, sliceCap);
     }
 
-    // ---- Navigation & quote highlighting ----
+    // ---- Navigation & Quote Highlighting ----
+
+    resolveLibraryID(body) {
+      if (body.libraryID != null && Number.isFinite(Number(body.libraryID))) {
+        return Number(body.libraryID);
+      }
+      if (body.groupID != null && String(body.groupID).trim() !== "") {
+        const gid = Number(body.groupID);
+        if (Number.isInteger(gid) && gid > 0 && Zotero.Groups?.getLibraryIDFromGroupID) {
+          try {
+            const libID = Zotero.Groups.getLibraryIDFromGroupID(gid);
+            if (libID) return libID;
+          } catch (e) {
+            debugLog("getLibraryIDFromGroupID failed", e);
+          }
+        }
+      }
+      return Zotero.Libraries.userLibraryID;
+    }
 
     async navigate(body) {
       this.touchActivity();
+      const libraryID = this.resolveLibraryID(body);
+
       if (body.itemKey && !body.attachmentKey) {
-        const libraryID = body.libraryID || Zotero.Libraries.userLibraryID;
         const item = Zotero.Items.getByLibraryAndKey(libraryID, String(body.itemKey).toUpperCase());
-        if (!item) return { ok: false, error: `Item not found: ${body.itemKey}` };
+        if (!item) return { ok: false, statusCode: 404, error: `Item not found: ${body.itemKey}` };
         const win = mainWindow();
         win?.Zotero_Tabs?.select("zotero-pane");
         await win.ZoteroPane.selectItem(item.id);
@@ -1149,9 +1600,8 @@ var ZoteroBridge = (() => {
         return { ok: true, action: "select-item", itemKey: item.key };
       }
       if (body.collectionKey) {
-        const libraryID = body.libraryID || Zotero.Libraries.userLibraryID;
         const coll = Zotero.Collections.getByLibraryAndKey(libraryID, String(body.collectionKey).toUpperCase());
-        if (!coll) return { ok: false, error: `Collection not found: ${body.collectionKey}` };
+        if (!coll) return { ok: false, statusCode: 404, error: `Collection not found: ${body.collectionKey}` };
         const win = mainWindow();
         win?.Zotero_Tabs?.select("zotero-pane");
         await win.ZoteroPane.collectionsView.selectCollection(coll.id);
@@ -1163,7 +1613,6 @@ var ZoteroBridge = (() => {
       if (!requestedKey) {
         return { ok: false, statusCode: 400, error: "Provide attachmentKey, itemKey, or collectionKey" };
       }
-      const libraryID = body.libraryID || Zotero.Libraries.userLibraryID;
       let item = Zotero.Items.getByLibraryAndKey(libraryID, requestedKey);
       if (!item) {
         for (const lib of Zotero.Libraries.getAll?.() || []) {
@@ -1174,11 +1623,12 @@ var ZoteroBridge = (() => {
       if (!item) return { ok: false, statusCode: 404, error: `Attachment not found: ${requestedKey}` };
 
       if (!item.isAttachment?.()) {
-        // Regular parent item: auto-resolve best PDF attachment instead of failing inside Reader.open
         let best = null;
         try {
           best = item.getBestAttachment ? await item.getBestAttachment() : null;
-        } catch (e) {}
+        } catch (e) {
+          debugLog("getBestAttachment failed", e);
+        }
         if (!best || !best.isAttachment?.()) {
           try {
             const ids = item.getAttachments?.() || [];
@@ -1189,25 +1639,29 @@ var ZoteroBridge = (() => {
                 break;
               }
             }
-          } catch (e) {}
+          } catch (e) {
+            debugLog("getAttachments fallback failed", e);
+          }
         }
         if (!best || !best.isAttachment?.()) {
           return { ok: false, statusCode: 400, error: `Item is not a PDF attachment: ${item.key}` };
         }
         item = best;
       }
+
       const attachmentKey = item.key;
       const itemLibraryID = item.libraryID;
       let groupID = null;
       if (itemLibraryID != null && itemLibraryID !== Zotero.Libraries.userLibraryID) {
         try {
           groupID = Zotero.Libraries.get(itemLibraryID)?.groupID || null;
-        } catch (e) {}
+        } catch (e) {
+          debugLog("navigate groupID lookup failed", e);
+        }
       }
 
       const quote = String(body.quote || "").trim().slice(0, 600);
-      const findOpen = () =>
-        (Zotero.Reader._readers || []).find((r) => r.itemID === item.id && !r._isTabClosed);
+      const findOpen = () => (Zotero.Reader._readers || []).find((r) => r.itemID === item.id && !r._isTabClosed);
 
       let initialPageNumber = null;
       if (body.page != null && String(body.page).trim() !== "" && !Number.isNaN(Number(body.page))) {
@@ -1226,13 +1680,17 @@ var ZoteroBridge = (() => {
 
       try {
         if (reader._initPromise) await reader._initPromise;
-      } catch (e) {}
+      } catch (e) {
+        debugLog("reader._initPromise failed", e);
+      }
       try {
         const view = reader._internalReader?._lastView || reader._internalReader?._primaryView;
         if (view?.initializedPromise) await view.initializedPromise;
-      } catch (e) {}
+      } catch (e) {
+        debugLog("view.initializedPromise failed", e);
+      }
 
-      let targetPageIndex = await this.resolvePageIndex(reader, body);
+      const targetPageIndex = await this.resolvePageIndex(reader, body);
       let matched = false;
       let usedPageIndex = targetPageIndex;
       let rects = [];
@@ -1245,7 +1703,9 @@ var ZoteroBridge = (() => {
       } else if (Number.isInteger(targetPageIndex)) {
         try {
           await reader.navigate({ pageIndex: targetPageIndex });
-        } catch (e) {}
+        } catch (e) {
+          debugLog("reader.navigate failed", e);
+        }
       }
 
       this.onContextSignal(false);
@@ -1271,7 +1731,9 @@ var ZoteroBridge = (() => {
       const view = ir?._lastView || ir?._primaryView;
       try {
         if (view?.initializedPromise) await view.initializedPromise;
-      } catch (e) {}
+      } catch (e) {
+        debugLog("resolvePageIndex view init failed", e);
+      }
       const numPages =
         view?._iframeWindow?.PDFViewerApplication?.pdfDocument?.numPages ||
         view?._numPages ||
@@ -1293,7 +1755,9 @@ var ZoteroBridge = (() => {
           const labels = Array.from(view?._pageLabels || []);
           const i = labels.indexOf(s);
           if (i >= 0) return i;
-        } catch (e) {}
+        } catch (e) {
+          debugLog("resolvePageIndex pageLabels failed", e);
+        }
         const n = Number(s);
         if (Number.isFinite(n) && n > 0) return Math.floor(n) - 1;
       }
@@ -1313,10 +1777,15 @@ var ZoteroBridge = (() => {
         }
         try {
           if (view._pageLabelsPromise) await view._pageLabelsPromise;
-        } catch (e) {}
+        } catch (e) {
+          debugLog("highlightQuoteOnReader pageLabels failed", e);
+        }
         const labels = Array.from(view._pageLabels || []);
         const numPages =
-          view._iframeWindow?.PDFViewerApplication?.pdfDocument?.numPages || labels.length || pageHint + 1;
+          view._iframeWindow?.PDFViewerApplication?.pdfDocument?.numPages ||
+          view._numPages ||
+          labels.length ||
+          pageHint + 1;
         const candidates = [pageHint, pageHint - 1, pageHint + 1];
 
         for (const o of candidates) {
@@ -1331,13 +1800,14 @@ var ZoteroBridge = (() => {
               return { matched: true, pageIndex: o, rects };
             }
           } catch (e) {
-            Zotero.debug("Zotero Bridge quote search page error: " + e);
+            debugLog(`quote search error on page ${o}`, e);
           }
         }
-        // Fallback: navigate to requested page even when quote text could not be matched
         try {
           await reader.navigate({ pageIndex: pageHint });
-        } catch (e) {}
+        } catch (e) {
+          debugLog("fallback page navigate failed", e);
+        }
         return { matched: false, pageIndex: pageHint, rects: [] };
       } catch (e) {
         Zotero.logError(e);
@@ -1352,7 +1822,7 @@ var ZoteroBridge = (() => {
       return url;
     }
 
-    // ---- Incoming zotero:// link hooks ----
+    // ---- Incoming zotero:// Link Hooks ----
 
     parseIncomingLink(spec) {
       if (typeof spec !== "string") return null;
@@ -1361,7 +1831,7 @@ var ZoteroBridge = (() => {
       if (m) {
         const params = new URLSearchParams(m[4] || "");
         const quote = (params.get("quote") || "").trim();
-        if (!quote) return null; // Plain page links handled natively and reliably by Zotero
+        if (!quote) return null;
         const libraryID = m[2] ? Zotero.Groups.getLibraryIDFromGroupID(Number(m[2])) : Zotero.Libraries.userLibraryID;
         return { attachmentKey: m[3].toUpperCase(), libraryID, page: params.get("page") || undefined, quote };
       }
@@ -1385,6 +1855,7 @@ var ZoteroBridge = (() => {
       try {
         parsed = this.parseIncomingLink(spec);
       } catch (e) {
+        debugLog("parseIncomingLink failed", e);
         return false;
       }
       if (!parsed) return false;
@@ -1421,9 +1892,15 @@ var ZoteroBridge = (() => {
     // ---- Rich Notes ----
 
     decodeBase64(base64) {
-      const clean = String(base64 || "").replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "");
+      const clean = String(base64 || "")
+        .replace(/^data:[^;]+;base64,/, "")
+        .replace(/\s+/g, "");
       if (!clean || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean) || clean.length % 4 === 1) {
         throw new Error("Invalid base64 string");
+      }
+      const estimatedBytes = Math.floor((clean.length * 3) / 4);
+      if (estimatedBytes > MAX_SINGLE_IMAGE_BYTES) {
+        throw new Error(`Image exceeds max size of ${MAX_SINGLE_IMAGE_BYTES} bytes`);
       }
       const decoder = typeof atob === "function" ? atob : mainWindow()?.atob?.bind(mainWindow());
       if (!decoder) throw new Error("Base64 decoder unavailable");
@@ -1434,30 +1911,36 @@ var ZoteroBridge = (() => {
     }
 
     async createNote(body) {
-      const content =
-        body.html || body.markdown || body.content || body.html_or_markdown || body.text || "";
-      if (!String(content).trim() && !(body.images || []).length) {
+      const content = body.html || body.markdown || body.content || body.html_or_markdown || body.text || "";
+      if (!String(content).trim() && !(Array.isArray(body.images) && body.images.length)) {
         return { ok: false, statusCode: 400, error: "Empty note content" };
       }
 
       const parentItemKey = String(body.parentItemKey || body.parent_item_key || "").trim();
       const collectionKey = String(body.collectionKey || body.collection_key || "").trim();
-      let libraryID = body.libraryID || null;
+      let libraryID =
+        body.libraryID != null || body.groupID != null ? this.resolveLibraryID(body) : null;
       let parentItem = null;
       let collection = null;
 
       if (parentItemKey) {
-        parentItem = Zotero.Items.getByLibraryAndKey(libraryID || Zotero.Libraries.userLibraryID, parentItemKey.toUpperCase());
+        parentItem = Zotero.Items.getByLibraryAndKey(
+          libraryID || Zotero.Libraries.userLibraryID,
+          parentItemKey.toUpperCase()
+        );
         if (!parentItem) {
           for (const lib of Zotero.Libraries.getAll?.() || []) {
             parentItem = Zotero.Items.getByLibraryAndKey(lib.libraryID, parentItemKey.toUpperCase());
             if (parentItem) break;
           }
         }
-        if (!parentItem) return { ok: false, statusCode: 400, error: `parentItemKey not found: ${parentItemKey}` };
+        if (!parentItem) return { ok: false, statusCode: 404, error: `parentItemKey not found: ${parentItemKey}` };
         libraryID = parentItem.libraryID;
       } else if (collectionKey) {
-        collection = Zotero.Collections.getByLibraryAndKey(libraryID || Zotero.Libraries.userLibraryID, collectionKey.toUpperCase());
+        collection = Zotero.Collections.getByLibraryAndKey(
+          libraryID || Zotero.Libraries.userLibraryID,
+          collectionKey.toUpperCase()
+        );
         if (!collection) {
           for (const lib of Zotero.Libraries.getAll?.() || []) {
             collection = Zotero.Collections.getByLibraryAndKey(lib.libraryID, collectionKey.toUpperCase());
@@ -1478,13 +1961,19 @@ var ZoteroBridge = (() => {
 
       const images = Array.isArray(body.images) ? body.images.slice() : [];
       let text = String(content);
-      const dataRe = /!\[([^\]]*)\]\(data:image\/(png|jpeg|jpg);base64,([A-Za-z0-9+/=\s]+)\)/g;
+      const dataRe = /!\[([^\]]*)\]\(data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)\)/gi;
       text = text.replace(dataRe, (full, alt, ext, b64) => {
         const idx = images.length;
-        images.push({ data: b64.replace(/\s+/g, ""), mimeType: ext === "png" ? "image/png" : "image/jpeg" });
+        const lowerExt = ext.toLowerCase();
+        const mimeType = lowerExt === "jpg" ? "image/jpeg" : `image/${lowerExt}`;
+        images.push({ data: b64.replace(/\s+/g, ""), mimeType });
         return `{{image:${idx}}}`;
       });
-      text = text.replace(/!\[[^\]]*\]\((?:image:|img:)(\d+)\)/g, (full, n) => `{{image:${n}}}`);
+      text = text.replace(/!\[[^\]]*\]\((?:image:|img:)(\d+)\)/gi, (full, n) => `{{image:${n}}}`);
+
+      if (images.length > MAX_NOTE_IMAGES) {
+        return { ok: false, statusCode: 400, error: `Too many images (max ${MAX_NOTE_IMAGES})` };
+      }
 
       const rawBody = looksLikeHtml(text) && !body.forceMarkdown ? sanitizeNoteHtml(text) : markdownToHtml(text);
       const innerHasSchema = /data-schema-version=/.test(rawBody);
@@ -1497,13 +1986,20 @@ var ZoteroBridge = (() => {
           const raw = images[i];
           const b64 = typeof raw === "string" ? raw : raw?.data || raw?.base64 || "";
           if (!b64 || !String(b64).trim()) continue;
-          const mime = (typeof raw === "object" && (raw.mimeType || raw.contentType)) || "image/png";
+          const mimeRaw = String((typeof raw === "object" && (raw.mimeType || raw.contentType)) || "image/png")
+            .trim()
+            .toLowerCase();
+          const mime = ALLOWED_IMAGE_MIMES.has(mimeRaw) ? mimeRaw : "image/png";
           const bytes = this.decodeBase64(b64);
           if (!BlobCtor) throw new Error("Blob constructor unavailable");
           const blob = new BlobCtor([bytes], { type: mime });
           const attrs = [];
-          if (raw && typeof raw === "object" && raw.width) attrs.push(`width="${Number(raw.width)}"`);
-          if (raw && typeof raw === "object" && raw.height) attrs.push(`height="${Number(raw.height)}"`);
+          if (raw && typeof raw === "object") {
+            const w = Number(raw.width);
+            if (Number.isFinite(w) && w > 0 && w <= 10000) attrs.push(`width="${Math.round(w)}"`);
+            const h = Number(raw.height);
+            if (Number.isFinite(h) && h > 0 && h <= 10000) attrs.push(`height="${Math.round(h)}"`);
+          }
           prepared.push({ origIndex: i, blob, extraAttrs: attrs.length ? " " + attrs.join(" ") : "" });
         }
       } catch (e) {
@@ -1529,11 +2025,17 @@ var ZoteroBridge = (() => {
           imgTags.push({
             origIndex: p.origIndex,
             key: att.key,
-            tag: `<img data-attachment-key="${att.key}"${p.extraAttrs}>`,
+            tag: `<img data-attachment-key="${escapeHtml(att.key)}"${p.extraAttrs}>`,
           });
         }
 
-        let htmlBody = rawBody;
+        // Protect <pre> code blocks during {{image:N}} placeholder replacement
+        const preBlocks = [];
+        let htmlBody = rawBody.replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/gi, (m) => {
+          preBlocks.push(m);
+          return `\u0000PRE${preBlocks.length - 1}\u0000`;
+        });
+
         const placedKeys = new Set();
         for (const entry of imgTags) {
           const tokenRe = new RegExp(`\\{\\{\\s*image:${entry.origIndex}\\s*\\}\\}`, "g");
@@ -1546,6 +2048,8 @@ var ZoteroBridge = (() => {
           .replace(/<p>\s*\{\{\s*image:\d+\s*\}\}\s*<\/p>/g, "")
           .replace(/\{\{\s*image:\d+\s*\}\}/g, "");
 
+        htmlBody = htmlBody.replace(/\u0000PRE(\d+)\u0000/g, (m, i) => preBlocks[Number(i)] || "");
+
         for (const entry of imgTags) {
           if (!placedKeys.has(entry.key)) {
             htmlBody += `<p>${entry.tag}</p>`;
@@ -1555,22 +2059,25 @@ var ZoteroBridge = (() => {
         if (body.title) {
           htmlBody = `<h1>${escapeHtml(String(body.title).trim())}</h1>` + htmlBody;
         }
-        const finalHtml = innerHasSchema
-          ? htmlBody
-          : `<div data-schema-version="9">${htmlBody}</div>`;
+        const finalHtml = innerHasSchema ? htmlBody : `<div data-schema-version="9">${htmlBody}</div>`;
         note.setNote(finalHtml);
         await note.saveTx();
       } catch (e) {
         if (note.id) {
           try {
             await note.eraseTx();
-          } catch (err) {}
+          } catch (err) {
+            debugLog("rollback note.eraseTx failed", err);
+          }
         }
         throw e;
       }
 
       this.onContextSignal(false);
-      const libPrefix = libraryID === Zotero.Libraries.userLibraryID ? "library" : `groups/${Zotero.Libraries.get(libraryID).groupID}`;
+      const libPrefix =
+        libraryID === Zotero.Libraries.userLibraryID
+          ? "library"
+          : `groups/${Zotero.Libraries.get(libraryID).groupID}`;
       return {
         ok: true,
         noteKey: note.key,
@@ -1582,7 +2089,7 @@ var ZoteroBridge = (() => {
       };
     }
 
-    // ---- Cross-device push & sync file ----
+    // ---- Cross-Device Push & Sync File ----
 
     schedulePush() {
       const url = prefGet("remotePushUrl").trim();
@@ -1596,7 +2103,7 @@ var ZoteroBridge = (() => {
       this.pushTimerWin = w;
       this.pushTimer = w.setTimeout(() => {
         this.pushTimer = null;
-        this.pushNow().catch((e) => Zotero.debug("Zotero Bridge push error: " + e));
+        this.pushNow().catch((e) => debugLog("scheduled push failed", e));
       }, PUSH_DEBOUNCE_MS);
     }
 
@@ -1621,28 +2128,39 @@ var ZoteroBridge = (() => {
           await IOUtils.writeUTF8(filePath, json);
           try {
             await IOUtils.remove(tmpPath, { force: true });
-          } catch (e) {}
+          } catch (e) {
+            debugLog("tmp sync file cleanup failed", e);
+          }
         }
         return { ok: true, path: filePath };
       } catch (e) {
+        debugLog("atomic sync file write failed, retrying direct", e);
         try {
           await IOUtils.writeUTF8(filePath, json);
           try {
             await IOUtils.remove(tmpPath, { force: true });
-          } catch (e2) {}
+          } catch (e2) {
+            debugLog("tmp sync file cleanup failed", e2);
+          }
           return { ok: true, path: filePath };
         } catch (e2) {
-          return { ok: false, error: String(e2?.message || e2) };
+          return { ok: false, path: filePath, error: String(e2?.message || e2) };
         }
       }
     }
 
     async pushNow() {
       const url = prefGet("remotePushUrl").trim();
-      const token = prefGet("remoteToken").trim();
+      const token = normalizeToken(prefGet("remoteToken"));
       const syncPath = prefGet("syncFilePath").trim();
       if (!url && !syncPath) {
-        return { ok: false, error: "remotePushUrl is not configured" };
+        return { ok: false, error: "Configure a Remote push URL or Sync file path first." };
+      }
+      if (url) {
+        const urlCheck = validatePushUrl(url);
+        if (!urlCheck.ok) {
+          return { ok: false, error: urlCheck.error };
+        }
       }
 
       if (this.pushInFlight) {
@@ -1663,14 +2181,17 @@ var ZoteroBridge = (() => {
           if (token) headers["Authorization"] = `Bearer ${token}`;
           let controller = null;
           let timeoutId = null;
-          if (w.AbortController) {
+          if (w?.AbortController) {
             controller = new w.AbortController();
             timeoutId = w.setTimeout(() => {
               try {
                 controller.abort();
-              } catch (e) {}
-            }, 8000);
+              } catch (e) {
+                debugLog("abort failed", e);
+              }
+            }, PUSH_TIMEOUT_MS);
           }
+          const startedAt = Date.now();
           try {
             const res = await w.fetch(url, {
               method: "POST",
@@ -1678,18 +2199,46 @@ var ZoteroBridge = (() => {
               body: JSON.stringify(ctx),
               signal: controller ? controller.signal : undefined,
             });
-            results.remote = { ok: res.ok, status: res.status, url };
-            this.lastPushStatus = { ok: res.ok, status: res.status, at: localISO(Date.now()) };
+            const latencyMs = Math.max(0, Date.now() - startedAt);
+            let detail = "";
+            if (!res.ok && typeof res.text === "function") {
+              try {
+                const rawText = (await res.text()) || "";
+                try {
+                  const parsed = JSON.parse(rawText);
+                  detail = String(parsed?.error || "").slice(0, 240);
+                } catch {
+                  detail = rawText.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 240);
+                }
+              } catch {
+                // Ignore body read error on non-OK response
+              }
+            }
+            results.remote = {
+              ok: Boolean(res.ok),
+              status: res.status,
+              latencyMs,
+              url,
+              ...(detail ? { detail } : {}),
+            };
+            this.lastPushStatus = {
+              ok: Boolean(res.ok),
+              status: res.status,
+              latencyMs,
+              at: localISO(Date.now()),
+            };
           } catch (e) {
-            results.remote = { ok: false, url, error: String(e?.message || e) };
-            this.lastPushStatus = { ok: false, error: String(e?.message || e), at: localISO(Date.now()) };
+            const latencyMs = Math.max(0, Date.now() - startedAt);
+            const errMsg = String(e?.message || e);
+            results.remote = { ok: false, url, latencyMs, error: errMsg };
+            this.lastPushStatus = { ok: false, error: errMsg, at: localISO(Date.now()) };
           } finally {
-            if (timeoutId) w.clearTimeout(timeoutId);
+            if (timeoutId && w?.clearTimeout) w.clearTimeout(timeoutId);
           }
         }
         const allOk =
           (results.remote ? results.remote.ok : true) && (results.syncFile ? results.syncFile.ok : true);
-        return { ok: allOk, results, deviceName: ctx.deviceName, pushedAt: ctx.updatedAt };
+        return { ok: allOk, results, deviceName: ctx.deviceName, pushedAt: ctx.lastActivityAt };
       } finally {
         this.pushInFlight = false;
         if (this.pushQueued) {
@@ -1701,10 +2250,13 @@ var ZoteroBridge = (() => {
 
     async testPush() {
       this.touchActivity();
+      for (let i = 0; this.pushInFlight && i < 60; i++) {
+        await delay(50);
+      }
       return this.pushNow();
     }
 
-    // ---- Preferences pane ----
+    // ---- Preferences Pane ----
 
     registerPrefPane() {
       try {
@@ -1735,101 +2287,179 @@ var ZoteroBridge = (() => {
 
     mountPrefPane(root, win) {
       if (!root || !win) return;
-      const doc = root.ownerDocument || win.document;
-      const htmlNS = "http://www.w3.org/1999/xhtml";
+      const statusCardEl = root.querySelector("#zotero-bridge-status-card");
       const statusEl = root.querySelector("#zotero-bridge-status");
+      const detailWrapEl = root.querySelector("#zotero-bridge-detail-wrap");
+      const detailEl = root.querySelector("#zotero-bridge-detail");
       const summaryEl = root.querySelector("#zotero-bridge-context-summary");
-      const setStatus = (msg) => {
+      const toggleTokenBtn = root.querySelector("#zotero-bridge-toggle-token");
+      const tokenInput = root.querySelector('[data-pref="remoteToken"]');
+
+      const setStatus = (msg, { state = "info", detail = "" } = {}) => {
         if (statusEl) statusEl.textContent = msg;
+        if (statusCardEl && statusCardEl.style) {
+          const borderMap = {
+            ok: "rgba(34, 197, 94, 0.55)",
+            error: "rgba(239, 68, 68, 0.55)",
+            warn: "rgba(234, 179, 8, 0.55)",
+            info: "rgba(127, 127, 127, 0.28)",
+          };
+          const bgMap = {
+            ok: "rgba(34, 197, 94, 0.10)",
+            error: "rgba(239, 68, 68, 0.10)",
+            warn: "rgba(234, 179, 8, 0.10)",
+            info: "rgba(127, 127, 127, 0.08)",
+          };
+          statusCardEl.style.borderColor = borderMap[state] || borderMap.info;
+          statusCardEl.style.background = bgMap[state] || bgMap.info;
+        }
+        if (detailWrapEl && detailEl) {
+          if (detail) {
+            detailEl.textContent = detail;
+            detailWrapEl.style.display = "block";
+            detailWrapEl.open = false;
+          } else {
+            detailEl.textContent = "";
+            detailWrapEl.style.display = "none";
+            detailWrapEl.open = false;
+          }
+        }
       };
 
       const inputs = Array.from(root.querySelectorAll("[data-pref]"));
       for (const input of inputs) {
-        input.value = prefGet(input.getAttribute("data-pref"));
+        const key = input.getAttribute("data-pref");
+        input.value = normalizePrefValue(key, prefGet(key));
       }
 
-      const saveAll = () => {
-        for (const input of inputs) {
-          prefSet(input.getAttribute("data-pref"), input.value || "");
-        }
+      const saveInput = (input) => {
+        const key = input.getAttribute("data-pref");
+        const clean = normalizePrefValue(key, input.value);
+        if (input.value !== clean) input.value = clean;
+        prefSet(key, clean);
+        return clean;
       };
 
-      const onChangeHandlers = [];
+      const saveAll = () => {
+        for (const input of inputs) saveInput(input);
+        this.syncPollingState();
+      };
+
+      const inputListeners = [];
       for (const input of inputs) {
-        const onChange = () => {
-          prefSet(input.getAttribute("data-pref"), input.value || "");
+        const onFlush = () => {
+          saveInput(input);
           this.syncPollingState();
         };
-        input.addEventListener("change", onChange);
-        onChangeHandlers.push([input, onChange]);
+        input.addEventListener("change", onFlush);
+        input.addEventListener("blur", onFlush);
+        inputListeners.push([input, "change", onFlush], [input, "blur", onFlush]);
       }
+
+      const onToggleToken = () => {
+        if (!tokenInput || !toggleTokenBtn) return;
+        const hidden = tokenInput.type === "password";
+        tokenInput.type = hidden ? "text" : "password";
+        toggleTokenBtn.textContent = hidden ? "Hide" : "Show";
+      };
 
       const onSave = () => {
         saveAll();
-        this.syncPollingState();
-        setStatus(`Saved. Local health: ${HEALTH_URL}\nDevice: ${deviceName()} (${PLATFORM})`);
-      };
-      const onTestPush = async () => {
-        saveAll();
-        setStatus("Testing push (and sync file if set)...");
-        try {
-          const res = await this.testPush();
-          setStatus(`Test push result:\n${JSON.stringify(res, null, 2)}`);
-        } catch (e) {
-          setStatus(`Test push failed: ${e?.message || e}`);
+        const urlCheck = validatePushUrl(prefGet("remotePushUrl"));
+        if (!urlCheck.ok) {
+          setStatus(urlCheck.error, { state: "error" });
+          return;
         }
-      };
-      const onCopyHealth = () => {
-        try {
-          win.navigator.clipboard
-            .writeText(HEALTH_URL)
-            .then(() => setStatus(`Copied: ${HEALTH_URL}`))
-            .catch(() => {
-              Cc["@mozilla.org/widget/clipboardhelper;1"]
-                .getService(Ci.nsIClipboardHelper)
-                .copyString(HEALTH_URL);
-              setStatus(`Copied: ${HEALTH_URL}`);
-            });
-        } catch (e) {
-          try {
-            Cc["@mozilla.org/widget/clipboardhelper;1"]
-              .getService(Ci.nsIClipboardHelper)
-              .copyString(HEALTH_URL);
-            setStatus(`Copied: ${HEALTH_URL}`);
-          } catch (e2) {
-            setStatus(`Health URL (copy manually): ${HEALTH_URL}`);
-          }
-        }
+        setStatus(`Saved — Device: ${deviceName()} (${PLATFORM})`, { state: "ok" });
       };
 
       const saveBtn = root.querySelector("#zotero-bridge-save");
       const testBtn = root.querySelector("#zotero-bridge-test-push");
       const copyBtn = root.querySelector("#zotero-bridge-copy-health");
+
+      const formatLastPushLine = () => {
+        const lp = this.lastPushStatus;
+        if (!lp) return "";
+        const when = lp.at ? new Date(lp.at).toLocaleTimeString() : "";
+        if (lp.ok) {
+          const ms = Number.isFinite(lp.latencyMs) ? `, ${lp.latencyMs} ms` : "";
+          return `\nLast push: Connected (${lp.status} OK${ms})${when ? " at " + when : ""}`;
+        }
+        const reason = lp.status ? `HTTP ${lp.status}` : lp.error || "failed";
+        return `\nLast push: Failed (${reason})${when ? " at " + when : ""}`;
+      };
+
+      const onTestPush = async () => {
+        saveAll();
+        const urlCheck = validatePushUrl(prefGet("remotePushUrl"));
+        if (!urlCheck.ok) {
+          setStatus(urlCheck.error, { state: "error" });
+          return;
+        }
+        if (testBtn) testBtn.disabled = true;
+        setStatus("Testing push...", { state: "info" });
+        try {
+          const res = await this.testPush();
+          const formatted = formatPushStatus(res);
+          setStatus(formatted.summary, { state: formatted.state, detail: formatted.detail });
+        } catch (e) {
+          setStatus("Test push failed — unexpected error", {
+            state: "error",
+            detail: String(e?.message || e),
+          });
+        } finally {
+          if (testBtn) testBtn.disabled = false;
+        }
+      };
+
+      const onCopyHealth = () => {
+        const copyFallback = () => {
+          try {
+            Cc["@mozilla.org/widget/clipboardhelper;1"]
+              .getService(Ci.nsIClipboardHelper)
+              .copyString(HEALTH_URL);
+            setStatus(`Copied local health URL: ${HEALTH_URL}`, { state: "ok" });
+          } catch {
+            setStatus(`Local health URL: ${HEALTH_URL}`, { state: "info" });
+          }
+        };
+        try {
+          if (win.navigator?.clipboard?.writeText) {
+            win.navigator.clipboard
+              .writeText(HEALTH_URL)
+              .then(() => setStatus(`Copied local health URL: ${HEALTH_URL}`, { state: "ok" }))
+              .catch(copyFallback);
+          } else {
+            copyFallback();
+          }
+        } catch {
+          copyFallback();
+        }
+      };
+
+      toggleTokenBtn?.addEventListener("click", onToggleToken);
       saveBtn?.addEventListener("click", onSave);
       testBtn?.addEventListener("click", onTestPush);
       copyBtn?.addEventListener("click", onCopyHealth);
 
+      let baseSummary = "";
       this.getContext({ includePageText: false })
         .then((ctx) => {
-          if (summaryEl) {
-            const summary = ctx.attachmentKey
-              ? `Active PDF: ${ctx.title}\nattachmentKey=${ctx.attachmentKey}  page=${ctx.pageLabel} (pageIndex=${ctx.pageIndex}/${ctx.totalPages})\nselectionText=${ctx.selectionText ? ctx.selectionText.slice(0, 120) : "(none)"}`
-              : `Active context: library view\nselectedItems=${(ctx.selectedItems || []).map((i) => i.key).join(", ") || "(none)"}\nselectedCollection=${ctx.selectedCollection ? ctx.selectedCollection.name : "(none)"}`;
-            summaryEl.textContent = summary;
-          }
-          setStatus(`Bridge ready. Local health URL: ${HEALTH_URL}\nDevice name: ${deviceName()}  Platform: ${PLATFORM}`);
+          baseSummary = ctx.attachmentKey
+            ? `Active PDF: ${ctx.title || "(untitled)"}\nAttachment: ${ctx.attachmentKey}  ·  Page ${ctx.pageLabel || "?"}${ctx.totalPages ? ` of ${ctx.totalPages}` : ""}${ctx.selectionText ? `\nSelection: "${ctx.selectionText.slice(0, 100)}"` : ""}`
+            : `Active view: Library${(ctx.selectedItems || []).length ? ` (${ctx.selectedItems.map((i) => i.key).join(", ")})` : ""}${ctx.selectedCollection ? `  ·  Collection: ${ctx.selectedCollection.name}` : ""}`;
+          if (summaryEl) summaryEl.textContent = baseSummary + formatLastPushLine();
+          setStatus(`Bridge ready · Device: ${deviceName()} (${PLATFORM})`, { state: "info" });
         })
-        .catch(() => {});
+        .catch((e) => debugLog("prefpane context summary failed", e));
 
       const refreshTimer = win.setInterval(() => {
         if (!root.isConnected) {
           win.clearInterval(refreshTimer);
           return;
         }
-        if (summaryEl) {
-          summaryEl.textContent =
-            (summaryEl.textContent || "").split("\nLast push:")[0] +
-            (this.lastPushStatus ? `\nLast push: ${JSON.stringify(this.lastPushStatus)}` : "");
+        if (summaryEl && baseSummary) {
+          summaryEl.textContent = baseSummary + formatLastPushLine();
         }
       }, 3000);
 
@@ -1837,17 +2467,24 @@ var ZoteroBridge = (() => {
         win.clearInterval(refreshTimer);
         try {
           win.removeEventListener("unload", cleanup);
-        } catch (e) {}
-        for (const [el, fn] of onChangeHandlers) {
+        } catch (e) {
+          debugLog("remove unload listener failed", e);
+        }
+        for (const [el, evt, fn] of inputListeners) {
           try {
-            el.removeEventListener("change", fn);
-          } catch (e) {}
+            el.removeEventListener(evt, fn);
+          } catch (e) {
+            debugLog(`remove ${evt} listener failed`, e);
+          }
         }
         try {
+          toggleTokenBtn?.removeEventListener("click", onToggleToken);
           saveBtn?.removeEventListener("click", onSave);
           testBtn?.removeEventListener("click", onTestPush);
           copyBtn?.removeEventListener("click", onCopyHealth);
-        } catch (e) {}
+        } catch (e) {
+          debugLog("remove button listener failed", e);
+        }
         this.paneCleanups.delete(cleanup);
       };
       win.addEventListener("unload", cleanup, { once: true });
@@ -1865,6 +2502,12 @@ var ZoteroBridge = (() => {
       charRangeToRects,
       markdownToHtml,
       looksLikeHtml,
+      sanitizeNoteHtml,
+      sanitizePageLabel,
+      normalizeToken,
+      validatePushUrl,
+      validateLocalRequest,
+      formatPushStatus,
     },
   };
 })();

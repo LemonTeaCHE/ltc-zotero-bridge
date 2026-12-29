@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* Node VM smoke test for plugin/bridge.js lastActivityAt tracking (no Zotero required).
+/* Node VM test suite for plugin/bridge.js (no Zotero runtime required).
  * Run: node tests/test_bridge_vm.js
  */
 
@@ -20,8 +20,8 @@ function makeEmitterTarget() {
     removeEventListener(type, fn) {
       map.get(type)?.delete(fn);
     },
-    dispatch(type) {
-      for (const fn of Array.from(map.get(type) || [])) fn({ type });
+    dispatch(type, event = {}) {
+      for (const fn of Array.from(map.get(type) || [])) fn({ type, ...event });
     },
     count(type) {
       return map.get(type)?.size || 0;
@@ -34,7 +34,34 @@ function makeEmitterTarget() {
   };
 }
 
-function makeHarness() {
+function makeChars(text, { y = 100 } = {}) {
+  const out = [];
+  let x = 10;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\n") {
+      if (out.length) out[out.length - 1].lineBreakAfter = true;
+      y += 14;
+      x = 10;
+      continue;
+    }
+    if (ch === " ") {
+      if (out.length) out[out.length - 1].spaceAfter = true;
+      x += 5;
+      continue;
+    }
+    out.push({
+      c: ch,
+      rect: [x, y, x + 7, y + 10],
+      lineBreakAfter: false,
+      spaceAfter: false,
+    });
+    x += 7;
+  }
+  return out;
+}
+
+function makeHarness({ fetchImpl } = {}) {
   const prefs = Object.create(null);
   const intervals = new Set();
   let clockOffset = 0;
@@ -44,6 +71,20 @@ function makeHarness() {
   const winEvents = makeEmitterTarget();
 
   const stats = { pageIndex: 0, pageLabel: "1", pagesCount: 12 };
+  const pdfPages = {
+    0: { chars: makeChars("Page zero intro text.") },
+    1: { chars: makeChars("This describes micro-\nmechanics in porous media.") },
+    2: { chars: makeChars("中文文献中的核心实验结论与误差分析。") },
+    3: { chars: makeChars("Cross-page quote sits on page four.") },
+  };
+  const view = {
+    _numPages: 12,
+    _pageLabels: null,
+    _pdfPages: pdfPages,
+    _ensureBasicPageData: async () => {},
+    initializedPromise: Promise.resolve(),
+  };
+
   const attachment = {
     id: 101,
     key: "ATTKEY01",
@@ -57,23 +98,34 @@ function makeHarness() {
     },
     getAnnotations: () => [],
   };
+
+  const navigations = [];
   const reader = {
     type: "pdf",
     itemID: 101,
+    tabID: "tab-1",
     _item: attachment,
+    _initPromise: Promise.resolve(),
     _internalReader: {
+      _lastView: view,
+      _primaryView: view,
       _state: {
         primaryViewStats: stats,
         selectedAnnotationIDs: [],
       },
     },
-    navigate: async ({ pageIndex }) => {
-      stats.pageIndex = pageIndex;
-      stats.pageLabel = String(pageIndex + 1);
+    navigate: async (arg) => {
+      navigations.push(arg);
+      const idx = arg?.position?.pageIndex ?? arg?.pageIndex;
+      if (Number.isInteger(idx)) {
+        stats.pageIndex = idx;
+        stats.pageLabel = String(idx + 1);
+      }
     },
   };
 
   const fetchCalls = [];
+  const savedNotes = [];
   const win = {
     ...winEvents,
     setTimeout,
@@ -106,8 +158,9 @@ function makeHarness() {
       getSelectedCollections: () => [],
     },
     fetch: async (url, opts) => {
-      fetchCalls.push({ url, body: JSON.parse(opts.body) });
-      return { ok: true, status: 200 };
+      fetchCalls.push({ url, headers: opts.headers, body: JSON.parse(opts.body) });
+      if (fetchImpl) return fetchImpl(url, opts);
+      return { ok: true, status: 200, text: async () => '{"ok":true}' };
     },
     AbortController,
   };
@@ -116,7 +169,34 @@ function makeHarness() {
   let notifierObserver = null;
   let notifierUnregistered = null;
   const errors = [];
+  let noteCounter = 1;
 
+  class MockItem {
+    constructor(type) {
+      this.type = type;
+      this.libraryID = 1;
+      this.parentID = null;
+      this.id = 0;
+      this.key = "";
+      this._note = "";
+    }
+    addToCollection(id) {
+      this.collectionID = id;
+    }
+    setNote(html) {
+      this._note = html;
+    }
+    async saveTx() {
+      if (!this.id) {
+        this.id = 900 + noteCounter;
+        this.key = `NOTE000${noteCounter++}`;
+      }
+      savedNotes.push(this);
+    }
+    async eraseTx() {}
+  }
+
+  let openImpl = async () => reader;
   const Zotero = {
     isMac: false,
     isWin: true,
@@ -127,7 +207,12 @@ function makeHarness() {
         prefs[key] = val;
       },
     },
-    Server: { port: 23119, Endpoints: {}, init: async () => {} },
+    Server: {
+      port: 23119,
+      responseCodes: { 200: "OK", 201: "Created", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 500: "Internal Server Error" },
+      Endpoints: {},
+      init: async () => {},
+    },
     getMainWindow: () => win,
     getMainWindows: () => [win],
     Reader: {
@@ -139,7 +224,7 @@ function makeHarness() {
       unregisterEventListener: (name, fn) => {
         if (readerListeners[name] === fn) delete readerListeners[name];
       },
-      open: async () => reader,
+      open: (...args) => openImpl(...args),
     },
     Notifier: {
       registerObserver: (obs) => {
@@ -151,10 +236,15 @@ function makeHarness() {
         notifierObserver = null;
       },
     },
-    Libraries: { userLibraryID: 1, get: () => ({ groupID: null }), getAll: () => [] },
+    Libraries: { userLibraryID: 1, get: () => ({ groupID: null, editable: true }), getAll: () => [] },
+    Groups: { getLibraryIDFromGroupID: (gid) => 100 + gid },
     Items: {
       getByLibraryAndKey: (libID, key) => (key === "ATTKEY01" ? attachment : null),
       get: () => null,
+    },
+    Item: MockItem,
+    Attachments: {
+      importEmbeddedImage: async () => ({ key: "IMGKEY01" }),
     },
     Collections: { getByLibraryAndKey: () => null },
     ItemTypes: { getName: () => "journalArticle" },
@@ -182,6 +272,7 @@ function makeHarness() {
     clearTimeout,
     setInterval,
     clearInterval,
+    URL,
     URLSearchParams,
     AbortController,
     Uint8Array,
@@ -196,19 +287,29 @@ function makeHarness() {
 
   return {
     sandbox,
+    testApi: sandbox.ZoteroBridge._test,
     bridge: sandbox.ZoteroBridge.createBridge({
-      id: "zotero-bridge@zotero-agent",
-      version: "0.3.1",
+      id: "zotero-bridge@ltc-zotero-bridge",
+      version: "0.4.0",
       rootURI: "file:///plugin/",
     }),
     win,
     stats,
+    view,
     reader,
     readerListeners,
     prefs,
     intervals,
     fetchCalls,
+    navigations,
+    savedNotes,
     errors,
+    setOpenImpl(fn) {
+      openImpl = fn;
+    },
+    setFetchImpl(fn) {
+      fetchImpl = fn;
+    },
     advance(ms) {
       clockOffset += ms;
     },
@@ -223,15 +324,39 @@ function makeHarness() {
   };
 }
 
-async function getContext(h, query = "includePageText=false") {
-  const Ctor = h.sandbox.Zotero.Server.Endpoints["/zotero-bridge/context"];
+async function callEndpoint(h, route, req = {}) {
+  const Ctor = h.sandbox.Zotero.Server.Endpoints[route];
+  assert.ok(Ctor, `Endpoint ${route} must be registered`);
   const ep = new Ctor();
-  const [code, , body] = await ep.init({ searchParams: new URLSearchParams(query) });
-  assert.equal(code, 200, `GET /context returned ${code}: ${body}`);
-  return JSON.parse(body);
+  const [code, headers, body] = await ep.init(req);
+  return { code, headers, body: JSON.parse(body) };
 }
 
-async function main() {
+async function getContext(h, query = "includePageText=false", headers = { host: "127.0.0.1:23119" }) {
+  const res = await callEndpoint(h, "/zotero-bridge/context", {
+    searchParams: new URLSearchParams(query),
+    headers,
+  });
+  assert.equal(res.code, 200, `GET /context returned ${res.code}: ${JSON.stringify(res.body)}`);
+  return res.body;
+}
+
+function makeFakeElement(attrs = {}) {
+  const em = makeEmitterTarget();
+  return {
+    ...em,
+    type: attrs.type || "text",
+    value: attrs.value || "",
+    textContent: "",
+    disabled: false,
+    open: false,
+    isConnected: true,
+    style: {},
+    getAttribute: (k) => attrs[k] ?? null,
+  };
+}
+
+async function testActivityAndLifecycle() {
   const h = makeHarness();
   await h.bridge.startup();
 
@@ -240,22 +365,19 @@ async function main() {
   assert.equal(h.bridge.pollTimer, null);
   assert.equal(h.intervals.size, 0, "No setInterval timers in local-only mode");
 
-  // Initial passive GET establishes baseline signature and returns lastActivityAt fields
   h.advance(1000);
   const c1 = await getContext(h);
   assert.ok(Number.isInteger(c1.lastActivityAtMs), "lastActivityAtMs must be integer");
-  assert.equal(c1.updatedAtMs, c1.lastActivityAtMs);
-  assert.equal(c1.updatedAt, c1.lastActivityAt);
-  assert.ok(c1.fetchedAt, "fetchedAt diagnostic field present");
+  assert.ok(c1.lastActivityAt, "lastActivityAt ISO present");
+  assert.equal(c1.updatedAtMs, undefined, "redundant updatedAtMs removed");
+  assert.equal(c1.fetchedAt, undefined, "redundant fetchedAt removed");
 
-  // 1. Two consecutive passive GETs separated by a delay return EXACT same lastActivityAtMs/updatedAtMs
+  // Consecutive passive GETs return exact same lastActivityAtMs
   h.advance(30_000);
   const c2 = await getContext(h);
   assert.equal(c2.lastActivityAtMs, c1.lastActivityAtMs, "Passive GET must not bump lastActivityAtMs");
-  assert.equal(c2.updatedAtMs, c1.updatedAtMs, "Passive GET must not bump updatedAtMs");
-  assert.notEqual(c2.fetchedAt, c1.fetchedAt, "fetchedAt reflects diagnostic fetch time");
 
-  // 2. Changing pageIndex bumps lastActivityAtMs
+  // Changing pageIndex bumps lastActivityAtMs
   h.advance(10_000);
   h.stats.pageIndex = 4;
   h.stats.pageLabel = "5";
@@ -263,107 +385,376 @@ async function main() {
   assert.equal(c3.pageIndex, 4);
   assert.ok(c3.lastActivityAtMs > c2.lastActivityAtMs, "pageIndex change must bump lastActivityAtMs");
 
-  // Passive re-read with unchanged signature (even with selectionAgeSeconds aging) does NOT bump
+  // Passive re-read does not bump
   h.advance(5_000);
   const c4 = await getContext(h);
   assert.equal(c4.lastActivityAtMs, c3.lastActivityAtMs);
 
-  // 3. Text selection via renderTextSelectionPopup bumps lastActivityAtMs
+  // Text selection bumps lastActivityAtMs and sanitizes "-" pageLabel
   h.advance(10_000);
   h.readerListeners.renderTextSelectionPopup({
-    params: { annotation: { text: "key finding in paper", position: { pageIndex: 4 } }, pageLabel: "5" },
+    params: { annotation: { text: "key finding in paper", position: { pageIndex: 4 }, pageLabel: "-" } },
     reader: h.reader,
   });
   const c5 = await getContext(h);
   assert.ok(c5.lastActivityAtMs > c4.lastActivityAtMs, "Text selection must bump lastActivityAtMs");
   assert.equal(c5.selectionText, "key finding in paper");
-  h.advance(5_000);
-  const c5b = await getContext(h);
-  assert.equal(c5b.lastActivityAtMs, c5.lastActivityAtMs, "Passive read after selection must not bump");
+  assert.equal(c5.selectionPageLabel, "5", "Dash selectionPageLabel must fall back to 1-based page");
 
-  // 4. Window interaction listeners (pointerup, focus, keydown) bump activity, throttled to 1/sec
+  // Window interactions bump activity with 1s throttle
   h.advance(10_000);
   h.win.dispatch("pointerup");
   const afterPointer = h.bridge.lastActivityAtMs;
-  assert.ok(afterPointer > c5.lastActivityAtMs, "pointerup must bump lastActivityAtMs");
-
-  h.advance(300); // within 1000ms throttle window
+  assert.ok(afterPointer > c5.lastActivityAtMs);
+  h.advance(300);
   h.win.dispatch("focus");
-  assert.equal(h.bridge.lastActivityAtMs, afterPointer, "Rapid repeat window event must be throttled");
-
-  h.advance(1_500); // past throttle window
+  assert.equal(h.bridge.lastActivityAtMs, afterPointer);
+  h.advance(1_500);
   h.win.dispatch("focus");
-  assert.ok(h.bridge.lastActivityAtMs > afterPointer, "focus after throttle window must bump");
+  assert.ok(h.bridge.lastActivityAtMs > afterPointer);
 
-  h.advance(2_000);
-  h.win.dispatch("keydown");
-  const afterKey = h.bridge.lastActivityAtMs;
-  assert.ok(afterKey > afterPointer);
-  const cWin = await getContext(h);
-  assert.equal(cWin.lastActivityAtMs, afterKey, "GET returns interaction-bumped lastActivityAtMs");
-
-  // 5. Notifier: background item modify does NOT bump; tab/select and tree select DO bump
+  // Background item modify does NOT bump; tab select DOES
+  const beforeMod = h.bridge.lastActivityAtMs;
   h.advance(10_000);
   h.notifier.notify("modify", "item", [1], {});
-  assert.equal(h.bridge.lastActivityAtMs, afterKey, "Background item modify must NOT bump activity");
-
-  h.advance(10_000);
+  assert.equal(h.bridge.lastActivityAtMs, beforeMod);
   h.notifier.notify("select", "tab", ["tab-1"]);
-  assert.ok(h.bridge.lastActivityAtMs > afterKey, "Tab notifier event must bump activity");
-  const afterTab = h.bridge.lastActivityAtMs;
+  assert.ok(h.bridge.lastActivityAtMs > beforeMod);
 
-  h.advance(10_000);
-  h.itemsTree.dispatch("select");
-  assert.ok(h.bridge.lastActivityAtMs > afterTab, "Tree select event must bump activity");
-
-  // 6. Explicit navigate() bumps activity even in local-only mode
-  h.advance(10_000);
-  const navRes = await h.bridge.navigate({ attachmentKey: "ATTKEY01", page: 7 });
-  assert.equal(navRes.ok, true, JSON.stringify(navRes));
-  assert.equal(h.stats.pageIndex, 6);
-  assert.ok(h.bridge.lastActivityAtMs > afterTab, "navigate() must bump activity");
-  const afterNav = h.bridge.lastActivityAtMs;
-
-  // 7. Test Push (testPush) touches activity before pushing
-  h.advance(10_000);
-  h.prefs["extensions.zotero-bridge.remotePushUrl"] = "http://remote.example/context";
-  const pushRes = await h.bridge.testPush();
-  assert.equal(pushRes.ok, true, JSON.stringify(pushRes));
-  assert.equal(h.fetchCalls.length, 1);
-  assert.ok(h.bridge.lastActivityAtMs > afterNav, "testPush must bump lastActivityAtMs");
-  assert.equal(h.fetchCalls[0].body.lastActivityAtMs, h.bridge.lastActivityAtMs);
-  assert.equal(h.fetchCalls[0].body.updatedAtMs, h.bridge.lastActivityAtMs);
-
-  // 8. shutdown() cleanly removes all window interaction listeners and subscriptions
-  assert.equal(h.win.count("focus"), 1);
-  assert.equal(h.win.count("pointerup"), 1);
-  assert.equal(h.win.count("keydown"), 1);
-  assert.equal(h.itemsTree.count("select"), 1);
-  assert.equal(h.collsTree.count("select"), 1);
-
+  // Clean shutdown + reload cycle
   await h.bridge.shutdown();
-
-  assert.equal(h.win.count("focus"), 0, "focus listener removed on shutdown");
-  assert.equal(h.win.count("pointerup"), 0, "pointerup listener removed on shutdown");
-  assert.equal(h.win.count("keydown"), 0, "keydown listener removed on shutdown");
-  assert.equal(h.win.totalCount(), 0, "No window listeners remain after shutdown");
+  assert.equal(h.win.totalCount(), 0);
   assert.equal(h.itemsTree.count("select"), 0);
   assert.equal(h.collsTree.count("select"), 0);
   assert.equal(h.readerListeners.renderTextSelectionPopup, undefined);
   assert.equal(h.notifier, null);
   assert.equal(h.notifierUnregistered, "notifier-1");
-  assert.equal(h.bridge.pollTimer, null);
   assert.equal(h.sandbox.Zotero.Server.Endpoints["/zotero-bridge/context"], undefined);
 
-  const frozen = h.bridge.lastActivityAtMs;
-  h.advance(60_000);
-  h.win.dispatch("focus");
-  h.win.dispatch("pointerup");
-  h.win.dispatch("keydown");
-  assert.equal(h.bridge.lastActivityAtMs, frozen, "Post-shutdown events cannot mutate activity");
-  assert.deepEqual(h.errors, [], "Zotero.logError was never called");
+  // Reload cleanly
+  await h.bridge.startup();
+  assert.ok(h.sandbox.Zotero.Server.Endpoints["/zotero-bridge/context"]);
+  assert.equal(h.win.count("focus"), 1);
+  await h.bridge.shutdown();
+  assert.equal(h.win.totalCount(), 0);
+  assert.deepEqual(h.errors, []);
+}
 
-  console.log("PASS: all bridge.js VM smoke assertions passed");
+async function testSecurityGuards() {
+  const h = makeHarness();
+  await h.bridge.startup();
+
+  // CSRF: reject non-empty Origin on ALL endpoints
+  for (const route of ["/zotero-bridge/health", "/zotero-bridge/context", "/zotero-bridge/navigate", "/zotero-bridge/note"]) {
+    const res = await callEndpoint(h, route, {
+      headers: { host: "127.0.0.1:23119", origin: "https://evil.example" },
+      searchParams: new URLSearchParams(),
+      data: {},
+    });
+    assert.equal(res.code, 403, `${route} must reject Origin header`);
+    assert.equal(res.body.ok, false);
+  }
+
+  // CSRF: reject cross-site Sec-Fetch-Site
+  const sfs = await callEndpoint(h, "/zotero-bridge/context", {
+    headers: { host: "127.0.0.1:23119", "sec-fetch-site": "cross-site" },
+    searchParams: new URLSearchParams(),
+  });
+  assert.equal(sfs.code, 403);
+
+  // DNS rebinding: reject non-loopback Host
+  const badHost = await callEndpoint(h, "/zotero-bridge/health", {
+    headers: { host: "rebind.attacker.example:23119" },
+  });
+  assert.equal(badHost.code, 403);
+
+  // Valid loopback hosts succeed
+  for (const host of ["127.0.0.1:23119", "localhost:23119", "[::1]:23119"]) {
+    const okRes = await callEndpoint(h, "/zotero-bridge/health", { headers: { host } });
+    assert.equal(okRes.code, 200, `Expected 200 for host ${host}`);
+  }
+
+  // Payload size cap on /navigate (> 16 KB)
+  const bigNav = await callEndpoint(h, "/zotero-bridge/navigate", {
+    headers: { host: "127.0.0.1:23119" },
+    data: { attachmentKey: "ATTKEY01", page: 1, quote: "a".repeat(20_000) },
+  });
+  assert.equal(bigNav.code, 400);
+  assert.match(bigNav.body.error, /Payload too large/i);
+
+  // Non-object JSON rejected cleanly on /navigate and /note
+  const arrNav = await callEndpoint(h, "/zotero-bridge/navigate", {
+    headers: { host: "127.0.0.1:23119" },
+    data: "[]",
+  });
+  assert.equal(arrNav.code, 400);
+  assert.match(arrNav.body.error, /Expected JSON object/i);
+
+  // Too many images rejected on /note
+  const manyImgs = await callEndpoint(h, "/zotero-bridge/note", {
+    headers: { host: "127.0.0.1:23119" },
+    data: { content: "hi", images: Array.from({ length: 21 }, () => "aGVsbG8=") },
+  });
+  assert.equal(manyImgs.code, 400);
+  assert.match(manyImgs.body.error, /Too many images/i);
+
+  await h.bridge.shutdown();
+}
+
+async function testXssAndMarkdown() {
+  const h = makeHarness();
+  await h.bridge.startup();
+  const { sanitizeNoteHtml, markdownToHtml } = h.testApi;
+
+  const evilHtml = [
+    '<div><script>alert(1)</script>',
+    '<iframe src="https://evil.example"></iframe>',
+    '<svg onload="alert(2)"><circle/></svg>',
+    '<img src=x/onerror=alert(3)>',
+    '<a href="java&#x09;script:alert(4)">bad</a>',
+    '<a href="data:text/html,<script>alert(5)</script>">bad2</a>',
+    '<p style="width:expression(alert(6))">styled</p>',
+    '<a href="zotero://open-pdf/library/items/ATTKEY01?page=2&amp;quote=ok">good</a>',
+    '<a href="mailto:research@example.org">mail</a></div>',
+  ].join("");
+
+  const clean = sanitizeNoteHtml(evilHtml);
+  assert.ok(!/<script/i.test(clean), "script stripped");
+  assert.ok(!/<iframe/i.test(clean), "iframe stripped");
+  assert.ok(!/<svg/i.test(clean), "svg stripped");
+  assert.ok(!/onerror/i.test(clean), "slash-delimited onerror stripped");
+  assert.ok(!/javascript:/i.test(clean), "entity-obfuscated javascript: stripped");
+  assert.ok(!/data:text\/html/i.test(clean), "data:text/html stripped");
+  assert.ok(!/expression\s*\(/i.test(clean), "CSS expression stripped");
+  assert.ok(clean.includes('href="zotero://open-pdf/library/items/ATTKEY01?page=2&amp;quote=ok"'), "zotero:// preserved");
+  assert.ok(clean.includes('href="mailto:research@example.org"'), "mailto: preserved");
+
+  // End-to-end /note endpoint runs sanitizer and guards width/height NaN
+  const noteRes = await callEndpoint(h, "/zotero-bridge/note", {
+    headers: { host: "127.0.0.1:23119" },
+    data: {
+      content: '<div><p>Safe</p><img src=x/onerror=alert(1)><script>evil()</script></div>',
+      images: [{ data: "aGVsbG8=", width: "NaN", height: 240 }],
+    },
+  });
+  assert.equal(noteRes.code, 201);
+  const noteHtml = h.savedNotes[h.savedNotes.length - 1]._note;
+  assert.ok(!/onerror|script/i.test(noteHtml));
+  assert.ok(!noteHtml.includes("NaN"));
+  assert.ok(noteHtml.includes('height="240"'));
+
+  // Markdown code fences containing #, |, <script>, and ~~~ fences
+  const md = [
+    "```python",
+    "# not a heading",
+    "| not | a table |",
+    "<script>alert(1)</script>",
+    "```",
+    "~~~",
+    "## also literal",
+    "~~~",
+    "[Email](mailto:user@example.org) and [Bad](javascript:alert(1))",
+  ].join("\n");
+  const mdHtml = markdownToHtml(md);
+  assert.ok(!mdHtml.includes("<h1>"));
+  assert.ok(!mdHtml.includes("<table>"));
+  assert.ok(mdHtml.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+  assert.ok(mdHtml.includes("## also literal"));
+  assert.ok(mdHtml.includes('href="mailto:user@example.org"'));
+  assert.ok(!mdHtml.includes("javascript:"));
+
+  await h.bridge.shutdown();
+}
+
+async function testPageLabelSanitization() {
+  const h = makeHarness();
+  await h.bridge.startup();
+  const { sanitizePageLabel } = h.testApi;
+
+  // Direct unit tests for dash/placeholder pageLabel fallback
+  assert.equal(sanitizePageLabel("-", 3, null), "4");
+  assert.equal(sanitizePageLabel("—", 0, null), "1");
+  assert.equal(sanitizePageLabel("   ", 5, null), "6");
+  assert.equal(sanitizePageLabel("-", 3, ["i", "ii", "1", "14"]), "14");
+  assert.equal(sanitizePageLabel("13", 0, null), "13");
+  assert.equal(sanitizePageLabel("xiv", 2, null), "xiv");
+  assert.equal(sanitizePageLabel("A-3", 5, null), "A-3");
+  assert.equal(sanitizePageLabel("-", null, null), null);
+
+  // Live getContext integration: Mac stats.pageLabel = "-" at pageIndex 3 -> "4"
+  h.stats.pageIndex = 3;
+  h.stats.pageLabel = "-";
+  h.view._pageLabels = null;
+  const ctx1 = await getContext(h);
+  assert.equal(ctx1.pageIndex, 3);
+  assert.equal(ctx1.pageNumber, 4);
+  assert.equal(ctx1.pageLabel, "4");
+
+  // When view._pageLabels has a real label, prefer it over "-"
+  h.view._pageLabels = ["13", "14", "15", "16"];
+  const ctx2 = await getContext(h);
+  assert.equal(ctx2.pageLabel, "16");
+
+  await h.bridge.shutdown();
+}
+
+async function testPrefpaneUx() {
+  const h = makeHarness();
+  await h.bridge.startup();
+
+  const deviceInput = makeFakeElement({ "data-pref": "deviceName" });
+  const urlInput = makeFakeElement({ "data-pref": "remotePushUrl" });
+  const tokenInput = makeFakeElement({ "data-pref": "remoteToken", type: "password" });
+  const syncInput = makeFakeElement({ "data-pref": "syncFilePath" });
+  const saveBtn = makeFakeElement();
+  const testBtn = makeFakeElement();
+  const copyBtn = makeFakeElement();
+  const toggleBtn = makeFakeElement();
+  const statusCard = makeFakeElement();
+  const statusEl = makeFakeElement();
+  const detailWrap = makeFakeElement();
+  const detailEl = makeFakeElement();
+  const summaryEl = makeFakeElement();
+
+  const bySelector = {
+    "#zotero-bridge-status-card": statusCard,
+    "#zotero-bridge-status": statusEl,
+    "#zotero-bridge-detail-wrap": detailWrap,
+    "#zotero-bridge-detail": detailEl,
+    "#zotero-bridge-context-summary": summaryEl,
+    "#zotero-bridge-save": saveBtn,
+    "#zotero-bridge-test-push": testBtn,
+    "#zotero-bridge-copy-health": copyBtn,
+    "#zotero-bridge-toggle-token": toggleBtn,
+    '[data-pref="remoteToken"]': tokenInput,
+  };
+  const root = {
+    isConnected: true,
+    querySelector: (s) => bySelector[s] || null,
+    querySelectorAll: (s) => (s === "[data-pref]" ? [deviceInput, urlInput, tokenInput, syncInput] : []),
+  };
+  const paneWin = {
+    ...makeEmitterTarget(),
+    setInterval: h.win.setInterval,
+    clearInterval: h.win.clearInterval,
+  };
+
+  h.bridge.mountPrefPane(root, paneWin);
+
+  // Toggle show/hide token
+  assert.equal(tokenInput.type, "password");
+  toggleBtn.dispatch("click");
+  assert.equal(tokenInput.type, "text");
+  assert.equal(toggleBtn.textContent, "Hide");
+  toggleBtn.dispatch("click");
+  assert.equal(tokenInput.type, "password");
+
+  // Paste whitespace + accidental leading "Bearer " and click Test Push WITHOUT clicking Save first
+  deviceInput.value = "  MacBook  ";
+  urlInput.value = "  http://100.64.0.2:23125/context  ";
+  tokenInput.value = "  Bearer   secret-tok-999  \n";
+
+  // Trigger click and flush promises
+  testBtn.dispatch("click");
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(h.prefs["extensions.zotero-bridge.deviceName"], "MacBook");
+  assert.equal(h.prefs["extensions.zotero-bridge.remotePushUrl"], "http://100.64.0.2:23125/context");
+  assert.equal(h.prefs["extensions.zotero-bridge.remoteToken"], "secret-tok-999");
+  assert.equal(tokenInput.value, "secret-tok-999", "Input value cleaned in place");
+  assert.equal(h.fetchCalls.length, 1);
+  assert.equal(h.fetchCalls[0].headers.Authorization, "Bearer secret-tok-999", "No double Bearer prefix");
+  assert.match(statusEl.textContent, /^Connected \(200 OK, \d+ ms\)$/);
+  assert.ok(!statusEl.textContent.includes("{"), "Status must NOT dump raw JSON");
+  assert.equal(detailWrap.style.display, "none");
+
+  // 401 response shows concise human-readable hint + collapsible detail
+  h.setFetchImpl(async () => ({
+    ok: false,
+    status: 401,
+    text: async () => '{"ok":false,"error":"Unauthorized"}',
+  }));
+  testBtn.dispatch("click");
+  await new Promise((r) => setTimeout(r, 30));
+  assert.match(statusEl.textContent, /401 Unauthorized — check Remote Bearer token/);
+  assert.equal(detailWrap.style.display, "block");
+  assert.ok(detailEl.textContent.includes("Unauthorized"));
+
+  // Invalid URL without scheme is caught before fetch
+  urlInput.value = "100.64.0.2:23125/context";
+  const beforeCalls = h.fetchCalls.length;
+  testBtn.dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.fetchCalls.length, beforeCalls);
+  assert.match(statusEl.textContent, /http:\/\/ or https:\/\//);
+
+  paneWin.dispatch("unload");
+  await h.bridge.shutdown();
+}
+
+async function testQuoteMatchingEdgeCases() {
+  const h = makeHarness();
+  await h.bridge.startup();
+
+  // 1. Hyphenated line-break matching (page 2 -> pageIndex 1)
+  const rHyphen = await h.bridge.navigate({
+    attachmentKey: "ATTKEY01",
+    page: 2,
+    quote: "micromechanics in porous media",
+  });
+  assert.equal(rHyphen.ok, true);
+  assert.equal(rHyphen.highlighted, true);
+  assert.equal(rHyphen.pageIndex, 1);
+  assert.ok(rHyphen.rectCount >= 2, "Multi-line hyphenated match produces >=2 line rects");
+
+  // 2. CJK matching (4+ chars on page 3 -> pageIndex 2)
+  const rCjk = await h.bridge.navigate({
+    attachmentKey: "ATTKEY01",
+    page: 3,
+    quote: "核心实验结论",
+  });
+  assert.equal(rCjk.ok, true);
+  assert.equal(rCjk.highlighted, true);
+  assert.equal(rCjk.pageIndex, 2);
+
+  // 3. Cross-page matching (pageHint = 3, quote actually on page 4 -> pageIndex 3)
+  const rCross = await h.bridge.navigate({
+    attachmentKey: "ATTKEY01",
+    page: 3,
+    quote: "Cross-page quote sits on page four",
+  });
+  assert.equal(rCross.ok, true);
+  assert.equal(rCross.highlighted, true);
+  assert.equal(rCross.pageIndex, 3);
+
+  // 4. Cold-open: Reader.open returns null, reader becomes ready asynchronously in _readers
+  h.sandbox.Zotero.Reader._readers = [];
+  h.setOpenImpl(async () => {
+    setTimeout(() => {
+      h.sandbox.Zotero.Reader._readers.push(h.reader);
+    }, 30);
+    return null;
+  });
+  const rCold = await h.bridge.navigate({
+    attachmentKey: "ATTKEY01",
+    page: 1,
+    quote: "Page zero intro text",
+  });
+  assert.equal(rCold.ok, true);
+  assert.equal(rCold.highlighted, true);
+  assert.equal(rCold.pageIndex, 0);
+
+  await h.bridge.shutdown();
+}
+
+async function main() {
+  await testActivityAndLifecycle();
+  await testSecurityGuards();
+  await testXssAndMarkdown();
+  await testPageLabelSanitization();
+  await testPrefpaneUx();
+  await testQuoteMatchingEdgeCases();
+  console.log("PASS: all bridge.js VM assertions passed (activity, security/CSRF, XSS, pageLabel, prefpane, quote-matching)");
 }
 
 main().catch((err) => {

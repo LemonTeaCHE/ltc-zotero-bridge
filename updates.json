@@ -1,0 +1,18 @@
+{
+  "addons": {
+    "zotero-bridge@ltc-zotero-bridge": {
+      "updates": [
+        {
+          "version": "0.4.0",
+          "update_link": "https://raw.githubusercontent.com/LemonTeaCHE/ltc-zotero-bridge/main/dist/zotero-bridge.xpi",
+          "applications": {
+            "zotero": {
+              "strict_min_version": "7.0",
+              "strict_max_version": "*"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

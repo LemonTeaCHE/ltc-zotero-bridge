@@ -4,30 +4,26 @@ var ZoteroBridgePlugin;
 var zoteroBridgeStarting = false;
 
 async function startup({ id, version, rootURI, resourceURI }) {
+  zoteroBridgeStarting = true;
   try {
     if (!rootURI && resourceURI) rootURI = resourceURI.spec;
     await Zotero.initializationPromise;
     await Zotero.uiReadyPromise;
 
-    zoteroBridgeStarting = true;
-    try {
-      const scope = {
-        Zotero,
-        Services,
-        ChromeUtils,
-        IOUtils,
-        PathUtils,
-        Components,
-        Cc: Components.classes,
-        Ci: Components.interfaces,
-      };
-      Services.scriptloader.loadSubScript(rootURI + "bridge.js", scope);
-      const bridge = scope.ZoteroBridge.createBridge({ id, version, rootURI });
-      ZoteroBridgePlugin = bridge;
-      await bridge.startup();
-    } finally {
-      zoteroBridgeStarting = false;
-    }
+    const scope = {
+      Zotero,
+      Services,
+      ChromeUtils,
+      IOUtils,
+      PathUtils,
+      Components,
+      Cc: Components.classes,
+      Ci: Components.interfaces,
+    };
+    Services.scriptloader.loadSubScript(rootURI + "bridge.js", scope);
+    const bridge = scope.ZoteroBridge.createBridge({ id, version, rootURI });
+    ZoteroBridgePlugin = bridge;
+    await bridge.startup();
   } catch (e) {
     Zotero.logError(e);
   } finally {

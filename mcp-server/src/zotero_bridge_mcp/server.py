@@ -7,19 +7,21 @@ import asyncio
 import logging
 import os
 import sys
+from typing import Any
 
+from zotero_bridge_mcp import __version__
 from zotero_bridge_mcp.core import DEFAULT_BIND, BridgeCore
 
 try:  # mcp 2.x
     from mcp.server.mcpserver import MCPServer
 except ImportError:  # mcp 1.x
-    from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore
+    from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore[no-redef]
 
 
 def build_mcp_server(core: BridgeCore) -> MCPServer:
     server = MCPServer(
         "zotero-bridge-mcp",
-        version="0.2.0",
+        version=__version__,
         instructions=(
             "Bridge to live Zotero 7+ reading context across Windows/Mac devices (via local bridge plugin, "
             "HTTP push, relay, or synced JSON files), quote navigation links, and rich notes with embedded images. "
@@ -30,11 +32,11 @@ def build_mcp_server(core: BridgeCore) -> MCPServer:
     @server.tool(name="zotero_get_live_context")
     async def zotero_get_live_context(
         device: str = "auto", include_page_text: bool = True, max_page_chars: int = 4000
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Get the live Zotero reading context (open PDF, pageIndex/pageNumber/pageLabel, selectionText,
         selected annotations, current page text excerpt) from local Zotero or remote-pushed devices.
 
-        device="auto" picks the most recently active device by lastActivityAt (falling back to updatedAt); pass e.g. "Mac" or
+        device="auto" picks the most recently active device by lastActivityAt; pass e.g. "Mac" or
         "Windows" to override. max_page_chars caps currentPageText length (0..16000, default 4000).
         """
         return await asyncio.to_thread(
@@ -51,7 +53,7 @@ def build_mcp_server(core: BridgeCore) -> MCPServer:
         quote: str = "",
         device: str = "auto",
         group_id: str = "",
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Open a PDF attachment at 1-based page (optionally highlighting a verbatim quote) on local Zotero
         when target is local, and always return a clickable zotero://open-pdf link. Pass group_id for group libraries.
         """
@@ -69,8 +71,8 @@ def build_mcp_server(core: BridgeCore) -> MCPServer:
         html_or_markdown: str,
         parent_item_key: str = "",
         collection_key: str = "",
-        images: list | None = None,
-    ) -> dict:
+        images: list[Any] | None = None,
+    ) -> dict[str, Any]:
         """Create a Zotero note in local Zotero (child of parent_item_key or in collection_key) from HTML or
         Markdown with clickable zotero:// links and optional base64 PNG images (strings or {data, width, height}).
         Use {{image:0}} in the content to position image 0 inline; otherwise images are appended at the end.
@@ -84,7 +86,7 @@ def build_mcp_server(core: BridgeCore) -> MCPServer:
         )
 
     @server.tool(name="zotero_bridge_status")
-    async def zotero_bridge_status() -> dict:
+    async def zotero_bridge_status() -> dict[str, Any]:
         """Report local Zotero bridge reachability, HTTP receiver bind status/address, token path (redacted),
         configured relay/sync files, and all seen devices with last-seen age.
         """
@@ -96,6 +98,11 @@ def build_mcp_server(core: BridgeCore) -> MCPServer:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Zotero Bridge MCP server and context receiver")
     parser.add_argument(
+        "--version",
+        action="version",
+        version=f"zotero-bridge-mcp {__version__}",
+    )
+    parser.add_argument(
         "--receiver-only",
         action="store_true",
         help="Only run the HTTP context receiver on ZOTERO_BRIDGE_BIND (no stdio MCP server).",
@@ -103,7 +110,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--bind",
         default=None,
-        help="Override bind host:port (env ZOTERO_BRIDGE_BIND; 'off'/'none' disables listener; defaults to no listener in local-only mode)",
+        help=(
+            "Override bind host:port (env ZOTERO_BRIDGE_BIND; 'off'/'none' disables listener; "
+            "defaults to no listener in local-only mode)"
+        ),
     )
     args = parser.parse_args(argv)
 

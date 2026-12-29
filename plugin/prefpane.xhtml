@@ -1,38 +1,84 @@
-<html:div id="zotero-bridge-prefs" xmlns:html="http://www.w3.org/1999/xhtml" style="display: block; min-width: 0; font-family: sans-serif;"
+<html:div
+  id="zotero-bridge-prefs"
+  xmlns:html="http://www.w3.org/1999/xhtml"
+  style="display: block; min-width: 0; max-width: 640px; font-family: system-ui, -apple-system, sans-serif; line-height: 1.45;"
   data-search-strings-raw="Zotero,Bridge,device,push,Tailscale,relay,context,token,sync,remote">
-  <html:h2 style="margin-top: 0;">Zotero Bridge (zotero-bridge@zotero-agent)</html:h2>
-  <html:p style="opacity: 0.85; max-width: 640px;">
-    Headless bridge for MCP-compatible agents + zotero-bridge-mcp. Exposes local context on Zotero's 127.0.0.1:23119 server and can push this device's live context to a Windows receiver, a Cloudflare Worker relay, or a synced folder.
-  </html:p>
 
-  <html:div style="max-width: 680px; display: flex; flex-direction: column; gap: 10px;">
+  <html:div style="margin-bottom: 16px;">
+    <html:h2 style="margin: 0 0 6px 0; font-size: 18px; font-weight: 600;">Zotero Bridge</html:h2>
+    <html:p style="margin: 0; font-size: 13px; opacity: 0.78;">
+      Serves live reading context on localhost (127.0.0.1:23119). Configure cross-device push below only when reading on a different machine from your MCP host.
+    </html:p>
+  </html:div>
+
+  <html:div style="display: flex; flex-direction: column; gap: 14px;">
     <html:label style="display: flex; flex-direction: column; gap: 4px;">
-      <html:span><b>Device name</b> (default: Mac / Windows)</html:span>
-      <html:input type="text" data-pref="deviceName" placeholder="Mac" style="padding: 4px 6px;" />
+      <html:span style="font-size: 13px; font-weight: 600;">Device name</html:span>
+      <html:input
+        type="text"
+        data-pref="deviceName"
+        placeholder="Mac"
+        autocomplete="off"
+        style="padding: 6px 8px; border-radius: 5px; border: 1px solid rgba(127, 127, 127, 0.38);" />
+      <html:span style="font-size: 11px; opacity: 0.7;">Shown in multi-device selection (defaults to Mac / Windows / Linux).</html:span>
     </html:label>
 
     <html:label style="display: flex; flex-direction: column; gap: 4px;">
-      <html:span><b>Remote push URL</b> (Tailscale: http://&lt;win-ip&gt;:23125/context  or  Relay: https://...workers.dev/context)</html:span>
-      <html:input type="text" data-pref="remotePushUrl" placeholder="http://100.x.y.z:23125/context" style="padding: 4px 6px;" />
+      <html:span style="font-size: 13px; font-weight: 600;">Remote push URL</html:span>
+      <html:input
+        type="url"
+        data-pref="remotePushUrl"
+        placeholder="http://100.x.y.z:23125/context"
+        autocomplete="off"
+        style="padding: 6px 8px; border-radius: 5px; border: 1px solid rgba(127, 127, 127, 0.38);" />
+      <html:span style="font-size: 11px; opacity: 0.7;">Tailscale receiver (http://&lt;host-ip&gt;:23125/context) or Cloudflare Worker relay (https://...workers.dev/context).</html:span>
     </html:label>
 
     <html:label style="display: flex; flex-direction: column; gap: 4px;">
-      <html:span><b>Remote Bearer token</b> (must match ZOTERO_BRIDGE_TOKEN / token file on receiver)</html:span>
-      <html:input type="password" data-pref="remoteToken" style="padding: 4px 6px;" />
+      <html:span style="font-size: 13px; font-weight: 600;">Remote Bearer token</html:span>
+      <html:div style="display: flex; gap: 6px; align-items: center;">
+        <html:input
+          type="password"
+          data-pref="remoteToken"
+          placeholder="Paste token from receiver's ~/.zotero-bridge/token"
+          autocomplete="off"
+          style="flex: 1; padding: 6px 8px; border-radius: 5px; border: 1px solid rgba(127, 127, 127, 0.38);" />
+        <html:button type="button" id="zotero-bridge-toggle-token" style="padding: 5px 10px;">Show</html:button>
+      </html:div>
+      <html:span style="font-size: 11px; opacity: 0.7;">Whitespace and any leading "Bearer " prefix are stripped automatically.</html:span>
     </html:label>
 
     <html:label style="display: flex; flex-direction: column; gap: 4px;">
-      <html:span><b>Sync file path</b> (optional — OneDrive / iCloud / Syncthing shared folder, atomic JSON write)</html:span>
-      <html:input type="text" data-pref="syncFilePath" placeholder="/Users/me/Library/CloudStorage/.../zotero-context-mac.json" style="padding: 4px 6px;" />
+      <html:span style="font-size: 13px; font-weight: 600;">Sync file path (optional)</html:span>
+      <html:input
+        type="text"
+        data-pref="syncFilePath"
+        placeholder="/Users/me/Library/CloudStorage/.../zotero-context-mac.json"
+        autocomplete="off"
+        style="padding: 6px 8px; border-radius: 5px; border: 1px solid rgba(127, 127, 127, 0.38);" />
+      <html:span style="font-size: 11px; opacity: 0.7;">Atomic JSON output in a shared folder (iCloud / OneDrive / Syncthing) as an alternative to HTTP push.</html:span>
     </html:label>
 
-    <html:div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px;">
+    <html:div style="display: flex; flex-wrap: wrap; gap: 8px; padding-top: 2px;">
       <html:button type="button" id="zotero-bridge-save">Save Settings</html:button>
       <html:button type="button" id="zotero-bridge-test-push">Test Push</html:button>
       <html:button type="button" id="zotero-bridge-copy-health">Copy Local Health URL</html:button>
     </html:div>
 
-    <html:div id="zotero-bridge-status" style="padding: 8px; border-radius: 6px; background: rgba(127,127,127,0.12); font-family: monospace; font-size: 12px; white-space: pre-wrap;"></html:div>
-    <html:div id="zotero-bridge-context-summary" style="font-size: 12px; opacity: 0.85; white-space: pre-wrap;"></html:div>
+    <html:div
+      id="zotero-bridge-status-card"
+      style="padding: 10px 12px; border-radius: 6px; border: 1px solid rgba(127, 127, 127, 0.28); background: rgba(127, 127, 127, 0.08);">
+      <html:div id="zotero-bridge-status" style="font-size: 13px; font-weight: 500;"></html:div>
+      <html:details id="zotero-bridge-detail-wrap" style="display: none; margin-top: 6px; font-size: 12px;">
+        <html:summary style="cursor: pointer; opacity: 0.78;">Details</html:summary>
+        <html:pre
+          id="zotero-bridge-detail"
+          style="margin: 6px 0 0 0; padding: 6px 8px; border-radius: 4px; background: rgba(127, 127, 127, 0.12); font-family: monospace; font-size: 11px; white-space: pre-wrap; word-break: break-word;"></html:pre>
+      </html:details>
+    </html:div>
+
+    <html:div
+      id="zotero-bridge-context-summary"
+      style="font-size: 12px; opacity: 0.78; white-space: pre-wrap; padding: 2px 2px 0 2px;"></html:div>
   </html:div>
 </html:div>

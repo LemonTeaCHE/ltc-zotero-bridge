@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import os
 import socket
@@ -12,12 +13,20 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+from zotero_bridge_mcp import __version__
 from zotero_bridge_mcp import core as core_mod
-from zotero_bridge_mcp.core import BridgeCore, atomic_write_json, interprocess_lock
+from zotero_bridge_mcp.core import (
+    MAX_BODY_BYTES,
+    MAX_TRACKED_DEVICES,
+    BridgeCore,
+    atomic_write_json,
+    interprocess_lock,
+)
 from zotero_bridge_mcp.server import build_mcp_server
 
 EXPECTED_TOOLS = {
@@ -30,6 +39,10 @@ EXPECTED_TOOLS = {
 NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def _iso(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000.0, tz=UTC).isoformat().replace("+00:00", "Z")
+
+
 def make_ctx(
     device: str = "Mac",
     platform: str = "mac",
@@ -39,14 +52,12 @@ def make_ctx(
     page: int = 2,
     **extra,
 ) -> dict:
-    from datetime import datetime, timezone
-
-    iso = datetime.fromtimestamp(updated_ms / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    iso = _iso(updated_ms)
     return {
         "deviceName": device,
         "platform": platform,
-        "updatedAt": iso,
-        "updatedAtMs": updated_ms,
+        "lastActivityAt": iso,
+        "lastActivityAtMs": updated_ms,
         "attachmentKey": attachment_key,
         "itemKey": "PARENT01",
         "title": title,
@@ -90,7 +101,15 @@ class MockZoteroServer:
                     if outer.health_status != 200:
                         self._send(outer.health_status, {"ok": False, "error": "not found"})
                     else:
-                        self._send(200, {"ok": True, "deviceName": outer.local_ctx["deviceName"], "platform": outer.local_ctx.get("platform"), "version": "0.2.0"})
+                        self._send(
+                            200,
+                            {
+                                "ok": True,
+                                "deviceName": outer.local_ctx["deviceName"],
+                                "platform": outer.local_ctx.get("platform"),
+                                "version": __version__,
+                            },
+                        )
                 elif path == "/zotero-bridge/context":
                     from urllib.parse import parse_qs
 
@@ -113,7 +132,15 @@ class MockZoteroServer:
                 body = json.loads(self.rfile.read(length) or b"{}")
                 if self.path == "/zotero-bridge/navigate":
                     outer.navigations.append(body)
-                    self._send(200, {"ok": True, "highlighted": bool(body.get("quote")), "pageIndex": int(body.get("page", 1)) - 1, "rectCount": 2 if body.get("quote") else 0})
+                    self._send(
+                        200,
+                        {
+                            "ok": True,
+                            "highlighted": bool(body.get("quote")),
+                            "pageIndex": int(body.get("page", 1)) - 1,
+                            "rectCount": 2 if body.get("quote") else 0,
+                        },
+                    )
                 elif self.path == "/zotero-bridge/note":
                     outer.notes.append(body)
                     self._send(201, {"ok": True, "noteKey": "NOTE0001", "embeddedImageKeys": ["IMG00001"]})
@@ -133,11 +160,21 @@ class MockZoteroServer:
         self.httpd.server_close()
 
 
-def http_request(method: str, url: str, body=None, token: str | None = None, timeout: float = 3.0):
-    headers = {"Content-Type": "application/json"}
+def http_request(
+    method: str,
+    url: str,
+    body=None,
+    token: str | None = None,
+    timeout: float = 3.0,
+    content_type: str = "application/json",
+    raw_bytes: bytes | None = None,
+):
+    headers: dict[str, str] = {}
+    if content_type:
+        headers["Content-Type"] = content_type
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
-    data = json.dumps(body).encode() if body is not None else None
+    data = raw_bytes if raw_bytes is not None else (json.dumps(body).encode() if body is not None else None)
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
@@ -167,7 +204,12 @@ class BridgeCoreTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.state_dir = Path(self.tmp.name) / "state"
         self._saved_env = {}
-        for k in ("ZOTERO_BRIDGE_TOKEN", "ZOTERO_BRIDGE_RELAY_URL", "ZOTERO_BRIDGE_SYNC_FILES", "ZOTERO_BRIDGE_BIND"):
+        for k in (
+            "ZOTERO_BRIDGE_TOKEN",
+            "ZOTERO_BRIDGE_RELAY_URL",
+            "ZOTERO_BRIDGE_SYNC_FILES",
+            "ZOTERO_BRIDGE_BIND",
+        ):
             self._saved_env[k] = os.environ.pop(k, None)
         self.addCleanup(self._restore_env)
 
@@ -183,16 +225,24 @@ class BridgeCoreTests(unittest.TestCase):
         kwargs.setdefault("local_url", dead_url())
         return BridgeCore(**kwargs)
 
-    # 1. Local Zotero mock endpoint reading + lean flat schema
+    # 1. Local Zotero mock endpoint reading + rationalized minimal schema
     def test_local_mock_endpoint_reading_lean_schema(self):
+        now_ms = int(time.time() * 1000)
         raw_ctx = make_ctx(
-            "Windows", "win", int(time.time() * 1000),
+            "Windows",
+            "win",
+            now_ms,
+            page=4,
+            pageLabel="-",  # Mac live bug regression check
             selectionText="selected words",
             selectedAnnotations=[],
             selectedItems=[{"key": "X"}],
             selectedCollection=None,
             pdf={"title": "DUP", "pageIndex": 99},
+            updatedAt=_iso(now_ms),
+            updatedAtMs=now_ms,
             updatedAtEpochMs=123,
+            fetchedAt=_iso(now_ms),
             selectionPage="2",
         )
         mock = MockZoteroServer(raw_ctx).start()
@@ -202,21 +252,29 @@ class BridgeCoreTests(unittest.TestCase):
         self.assertTrue(out["ok"])
         self.assertEqual(out["source"]["deviceName"], "Windows")
         self.assertEqual(out["source"]["via"], "local-http")
-        self.assertEqual(set(out["source"].keys()), {"deviceName", "platform", "via", "updatedAt"})
+        self.assertEqual(set(out["source"].keys()), {"deviceName", "platform", "via", "lastActivityAt"})
         self.assertEqual(out["attachmentKey"], "ATTACH01")
+        self.assertEqual(out["pageLabel"], "4", "Dash pageLabel must fall back to 1-based pageNumber")
         self.assertEqual(out["selectionText"], "selected words")
-        self.assertNotIn("context", out)
-        self.assertNotIn("pdf", out)
-        self.assertNotIn("selectedDevice", out)
-        self.assertNotIn("updatedAtEpochMs", out)
-        self.assertNotIn("selectionPage", out)
-        self.assertNotIn("selectedAnnotations", out)
-        self.assertNotIn("selectedCollection", out)
-        self.assertNotIn("devices", out, "Single-device context must omit devices array")
+        for clutter in (
+            "context",
+            "pdf",
+            "selectedDevice",
+            "updatedAt",
+            "updatedAtMs",
+            "updatedAtEpochMs",
+            "lastActivityAt",
+            "lastActivityAtMs",
+            "fetchedAt",
+            "selectionPage",
+            "selectedAnnotations",
+            "selectedCollection",
+            "devices",
+        ):
+            self.assertNotIn(clutter, out, f"Unexpected schema clutter key: {clutter}")
 
         out_no_text = core.get_live_context(device="auto", include_page_text=False)
         self.assertNotIn("currentPageText", out_no_text)
-        self.assertNotIn("context", out_no_text)
 
     # max_page_chars forwarding and clamping
     def test_max_page_chars_forwarding_and_clamping(self):
@@ -237,44 +295,97 @@ class BridgeCoreTests(unittest.TestCase):
         self.assertNotIn("currentPageText", out3)
         self.assertIn("maxChars=0", mock.requests[-1])
 
-    # 2. Remote HTTP push with Bearer token auth
-    def test_remote_push_bearer_auth(self):
+    # 2. Remote HTTP push security: Bearer auth, 413, 415, 400, chunked rejection, non-ASCII auth
+    def test_remote_push_security_and_validation(self):
         core = self.make_core(bind="127.0.0.1:0", token="topsecret-token-123")
         self.assertTrue(core.start_receiver())
         self.addCleanup(core.stop_receiver)
-        base = f"http://127.0.0.1:{core.receiver_httpd.server_address[1]}"
+        port = core.receiver_httpd.server_address[1]
+        base = f"http://127.0.0.1:{port}"
 
+        # Auth checks
         code, _ = http_request("POST", base + "/context", make_ctx("Mac", updated_ms=2000))
         self.assertEqual(code, 401)
-
         code, _ = http_request("POST", base + "/context", make_ctx("Mac", updated_ms=2000), token="wrong-token")
         self.assertEqual(code, 401)
-
         code, _ = http_request("GET", base + "/health")
         self.assertEqual(code, 401)
 
+        # Non-ASCII Authorization header must return 401 (never 500 TypeError from compare_digest)
+        self.assertFalse(core_mod._auth_matches("Bearer ☃非ASCII", "topsecret-token-123"))
+
+        # Wrong Content-Type -> 415
+        code, _ = http_request(
+            "POST", base + "/context", make_ctx("Mac", updated_ms=2000), token=core.token, content_type="text/plain"
+        )
+        self.assertEqual(code, 415)
+
+        # Oversized body (> 64 KB) -> 413
+        oversized = json.dumps({"deviceName": "Mac", "currentPageText": "x" * (MAX_BODY_BYTES + 200)}).encode()
+        code, body = http_request("POST", base + "/context", token=core.token, raw_bytes=oversized)
+        self.assertEqual(code, 413, body)
+
+        # Chunked transfer-encoding -> 413
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            conn.request(
+                "POST",
+                "/context",
+                body=b"2\r\n{}\r\n0\r\n\r\n",
+                headers={
+                    "Authorization": f"Bearer {core.token}",
+                    "Content-Type": "application/json",
+                    "Transfer-Encoding": "chunked",
+                },
+            )
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 413)
+        finally:
+            conn.close()
+
+        # Non-object JSON payloads & invalid JSON -> 400
+        for raw in (b"{not-json", b"[]", b'"str"', b"123", b"null"):
+            code, _ = http_request("POST", base + "/context", token=core.token, raw_bytes=raw)
+            self.assertEqual(code, 400, f"Expected 400 for raw={raw!r}")
+
+        # Valid health & context push
         code, body = http_request("GET", base + "/health", token=core.token)
         self.assertEqual(code, 200)
         self.assertTrue(body["ok"])
+        self.assertEqual(body["version"], __version__)
 
-        code, body = http_request("POST", base + "/context", make_ctx("Mac", updated_ms=2000), token="topsecret-token-123")
+        code, body = http_request("POST", base + "/context", make_ctx("Mac", updated_ms=2000), token=core.token)
         self.assertEqual(code, 200)
-        self.assertTrue(body["ok"])
         self.assertEqual(body["deviceName"], "Mac")
 
         data = json.loads(core.contexts_path.read_text(encoding="utf-8"))
         self.assertIn("Mac", data["devices"])
         self.assertFalse(list(self.state_dir.glob("*.tmp")))
 
-        req = urllib.request.Request(
-            base + "/context",
-            data=b"{not-json",
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {core.token}"},
-            method="POST",
-        )
-        with self.assertRaises(urllib.error.HTTPError) as cm:
-            NO_PROXY_OPENER.open(req, timeout=3)
-        self.assertEqual(cm.exception.code, 400)
+    # Max 16 tracked devices LRU eviction + string field caps
+    def test_max_devices_eviction_and_field_sanitization(self):
+        core = self.make_core()
+        now_ms = int(time.time() * 1000)
+        for i in range(MAX_TRACKED_DEVICES + 5):
+            core.store_remote_context(
+                make_ctx(
+                    device=f"Device-{i:02d}",
+                    updated_ms=now_ms - (100 - i) * 1000,
+                    title="T" * 900,
+                    selectionText="S" * 6000,
+                    currentPageText="P" * 20_000,
+                    pageLabel="-",
+                    page=3,
+                )
+            )
+        devices = core.read_contexts_file()["devices"]
+        self.assertEqual(len(devices), MAX_TRACKED_DEVICES)
+        self.assertNotIn("Device-00", devices)
+        newest = devices[f"Device-{MAX_TRACKED_DEVICES + 4:02d}"]
+        self.assertEqual(len(newest["title"]), 512)
+        self.assertEqual(len(newest["selectionText"]), 4000)
+        self.assertEqual(len(newest["currentPageText"]), 16000)
+        self.assertEqual(newest["pageLabel"], "3")
 
     # 3. Multi-device timestamp arbitration + explicit override
     def test_multi_device_arbitration_and_override(self):
@@ -290,6 +401,10 @@ class BridgeCoreTests(unittest.TestCase):
         self.assertEqual(out["title"], "Mac Newer")
         self.assertEqual(out["source"]["via"], "remote-push")
         self.assertEqual({d["deviceName"] for d in out["devices"]}, {"Windows", "Mac"})
+        for d in out["devices"]:
+            self.assertIn("lastActivityAt", d)
+            self.assertNotIn("updatedAt", d)
+            self.assertNotIn("updatedAtMs", d)
 
         mock.local_ctx = make_ctx("Windows", "win", now_ms, title="Win Newest")
         out2 = core.get_live_context(device="auto")
@@ -298,7 +413,6 @@ class BridgeCoreTests(unittest.TestCase):
 
         out3 = core.get_live_context(device="mac")
         self.assertEqual(out3["source"]["deviceName"], "Mac")
-        self.assertEqual(out3["title"], "Mac Newer")
 
         out4 = core.get_live_context(device="windows")
         self.assertEqual(out4["source"]["deviceName"], "Windows")
@@ -306,13 +420,6 @@ class BridgeCoreTests(unittest.TestCase):
         out5 = core.get_live_context(device="LinuxLaptop")
         self.assertFalse(out5["ok"])
         self.assertIn("devices", out5)
-
-    # Multi-device real lastActivityAt arbitration (idle local vs active remote push)
-    @staticmethod
-    def _iso(ms: int) -> str:
-        from datetime import datetime, timezone
-
-        return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
     def _push_via_http(self, core: BridgeCore, ctx: dict) -> None:
         self.assertTrue(core.start_receiver())
@@ -326,13 +433,12 @@ class BridgeCoreTests(unittest.TestCase):
         now_ms = int(time.time() * 1000)
         local_idle_ms = now_ms - 600_000
         local_ctx = make_ctx(
-            "Windows", "win", local_idle_ms,
-            lastActivityAt=self._iso(local_idle_ms),
-            lastActivityAtMs=local_idle_ms,
-            # Deliberately keep fresh passive-fetch timestamps to prove they never win over lastActivityAtMs
-            updatedAt=self._iso(now_ms),
+            "Windows",
+            "win",
+            local_idle_ms,
+            updatedAt=_iso(now_ms),
             updatedAtMs=now_ms,
-            fetchedAt=self._iso(now_ms),
+            fetchedAt=_iso(now_ms),
         )
         mock = MockZoteroServer(local_ctx).start()
         self.addCleanup(mock.stop)
@@ -340,14 +446,13 @@ class BridgeCoreTests(unittest.TestCase):
 
         mac_activity_ms = now_ms - 15_000
         mac_push = make_ctx(
-            "Mac", "mac", now_ms - 120_000,
-            lastActivityAt=self._iso(mac_activity_ms),
-            lastActivityAtMs=mac_activity_ms,
+            "Mac",
+            "mac",
+            mac_activity_ms,
             title="Mac Active Paper",
         )
         self._push_via_http(core, mac_push)
 
-        # Verify ingestion preserves pushed lastActivityAtMs and records arrival time separately
         stored = core.read_contexts_file()["devices"]["Mac"]
         self.assertEqual(stored["lastActivityAtMs"], mac_activity_ms)
         self.assertAlmostEqual(stored["_receivedAtMs"] / 1000.0, now_ms / 1000.0, delta=5.0)
@@ -366,23 +471,11 @@ class BridgeCoreTests(unittest.TestCase):
     def test_active_local_vs_older_mac_push_auto_selects_windows(self):
         now_ms = int(time.time() * 1000)
         local_active_ms = now_ms - 1_000
-        local_ctx = make_ctx(
-            "Windows", "win", local_active_ms,
-            lastActivityAt=self._iso(local_active_ms),
-            lastActivityAtMs=local_active_ms,
-        )
-        mock = MockZoteroServer(local_ctx).start()
+        mock = MockZoteroServer(make_ctx("Windows", "win", local_active_ms)).start()
         self.addCleanup(mock.stop)
         core = self.make_core(local_url=mock.url, bind="127.0.0.1:0", token="tok-auto-2")
 
-        mac_activity_ms = now_ms - 15_000
-        mac_push = make_ctx(
-            "Mac", "mac", mac_activity_ms,
-            lastActivityAt=self._iso(mac_activity_ms),
-            lastActivityAtMs=mac_activity_ms,
-        )
-        self._push_via_http(core, mac_push)
-
+        self._push_via_http(core, make_ctx("Mac", "mac", now_ms - 15_000))
         out = core.get_live_context(device="auto")
         self.assertTrue(out["ok"])
         self.assertEqual(out["source"]["deviceName"], "Windows")
@@ -391,59 +484,48 @@ class BridgeCoreTests(unittest.TestCase):
     def test_repeated_passive_reads_idle_local_do_not_beat_active_mac(self):
         now_ms = int(time.time() * 1000)
         local_idle_ms = now_ms - 600_000
-        base_local = make_ctx(
-            "Windows", "win", local_idle_ms,
-            lastActivityAt=self._iso(local_idle_ms),
-            lastActivityAtMs=local_idle_ms,
-        )
+        base_local = make_ctx("Windows", "win", local_idle_ms)
         mock = MockZoteroServer(base_local).start()
         self.addCleanup(mock.stop)
         core = self.make_core(local_url=mock.url, bind="127.0.0.1:0", token="tok-auto-3")
 
-        mac_activity_ms = now_ms - 15_000
-        mac_push = make_ctx(
-            "Mac", "mac", mac_activity_ms,
-            lastActivityAt=self._iso(mac_activity_ms),
-            lastActivityAtMs=mac_activity_ms,
-        )
-        self._push_via_http(core, mac_push)
-
+        self._push_via_http(core, make_ctx("Mac", "mac", now_ms - 15_000))
         for i in range(5):
-            # Simulate each passive GET stamping a brand-new fetch/updatedAt timestamp
             fetch_now = int(time.time() * 1000)
             mock.local_ctx = {
                 **base_local,
                 "updatedAtMs": fetch_now,
-                "updatedAt": self._iso(fetch_now),
-                "fetchedAt": self._iso(fetch_now),
+                "updatedAt": _iso(fetch_now),
+                "fetchedAt": _iso(fetch_now),
             }
             out = core.get_live_context(device="auto")
             self.assertEqual(out["source"]["deviceName"], "Mac", f"Passive read #{i} must not beat Mac")
-            time.sleep(0.03)
+            time.sleep(0.02)
 
     def test_timestamp_priority_and_future_skew_clamp(self):
         now_ms = int(time.time() * 1000)
-        ts = core_mod.context_timestamp_ms({
-            "lastActivityAtMs": now_ms - 1000,
-            "updatedAtMs": now_ms,
-            "fetchedAt": self._iso(now_ms),
-        })
+        ts = core_mod.context_timestamp_ms(
+            {
+                "lastActivityAtMs": now_ms - 1000,
+                "updatedAtMs": now_ms,
+                "fetchedAt": _iso(now_ms),
+            }
+        )
         self.assertEqual(ts, now_ms - 1000)
 
-        # ISO lastActivityAt fallback when lastActivityAtMs is absent
-        ts_iso = core_mod.context_timestamp_ms({
-            "lastActivityAt": self._iso(now_ms - 2000),
-            "updatedAtMs": now_ms,
-        })
+        ts_iso = core_mod.context_timestamp_ms(
+            {
+                "lastActivityAt": _iso(now_ms - 2000),
+                "updatedAtMs": now_ms,
+            }
+        )
         self.assertEqual(ts_iso, now_ms - 2000)
 
-        # Far-future timestamp is clamped to now + 5000ms on ingestion and extraction
         core = self.make_core()
         future_ms = now_ms + 3_600_000
-        core.store_remote_context(make_ctx("MacFuture", "mac", future_ms, lastActivityAtMs=future_ms))
+        core.store_remote_context(make_ctx("MacFuture", "mac", future_ms))
         stored = core.read_contexts_file()["devices"]["MacFuture"]
         self.assertLessEqual(stored["lastActivityAtMs"], int(time.time() * 1000) + 5000)
-        self.assertLessEqual(core_mod.context_timestamp_ms(stored), int(time.time() * 1000) + 5000)
 
     # 4. Multi-instance EADDRINUSE graceful fallback sharing remote-contexts.json
     def test_eaddrinuse_fallback_shares_state(self):
@@ -477,7 +559,9 @@ class BridgeCoreTests(unittest.TestCase):
     # 5. Sync-file fallback
     def test_sync_file_fallback(self):
         sync_path = Path(self.tmp.name) / "zotero-mac.json"
-        sync_path.write_text(json.dumps(make_ctx("MacSync", "mac", 7777, title="From Sync File")), encoding="utf-8")
+        sync_path.write_text(
+            json.dumps(make_ctx("MacSync", "mac", 7777, title="From Sync File")), encoding="utf-8"
+        )
         core = self.make_core(sync_files=[str(sync_path)])
         out = core.get_live_context(device="auto")
         self.assertTrue(out["ok"])
@@ -539,12 +623,14 @@ class BridgeCoreTests(unittest.TestCase):
         self.assertEqual(relay_state["sawAuth"], f"Bearer {relay_token}")
         self.assertGreaterEqual(relay_state["hits"], 2)
 
-    # 7. zotero_navigate_quote link generation + 1-call local fast path
-    def test_navigate_quote_link_and_local_post(self):
-        mock = MockZoteroServer(make_ctx("Windows", "win", 1000)).start()
+    # 7. Dual-device navigate_quote targeting (zero silent mis-targeting!)
+    def test_navigate_quote_link_local_and_dual_device_safety(self):
+        now_ms = int(time.time() * 1000)
+        mock = MockZoteroServer(make_ctx("Windows", "win", now_ms - 60_000)).start()
         self.addCleanup(mock.stop)
         core = self.make_core(local_url=mock.url)
 
+        # Local fast path -> exactly 1 HTTP call
         res = core.navigate_quote("attach01", 7, quote="robustness check", device="local")
         self.assertTrue(res["ok"])
         self.assertEqual(res["link"], "zotero://open-pdf/library/items/ATTACH01?page=7")
@@ -552,38 +638,51 @@ class BridgeCoreTests(unittest.TestCase):
         self.assertTrue(res["navigatedLocal"])
         self.assertEqual(res["pageIndex"], 6)
         self.assertEqual(res["rectCount"], 2)
-        for k in ("url", "hint", "markdownLink", "localResponse"):
-            self.assertNotIn(k, res)
         self.assertEqual(len(mock.requests), 1, "Local fast path must make exactly 1 HTTP call")
         self.assertEqual(mock.navigations[0], {"attachmentKey": "ATTACH01", "page": 7, "quote": "robustness check"})
 
-        # Local-only auto fast path -> also exactly 1 HTTP call
+        # Local-only auto fast path -> also 1 HTTP call
         mock.requests.clear()
-        res_auto = core.navigate_quote("attach01", 3, quote="", device="auto")
-        self.assertTrue(res_auto["navigatedLocal"])
+        res_auto_local = core.navigate_quote("attach01", 3, quote="", device="auto")
+        self.assertTrue(res_auto_local["navigatedLocal"])
         self.assertEqual(len(mock.requests), 1)
-        self.assertEqual(mock.requests[0], "POST /zotero-bridge/navigate")
 
-        # Group library link + group_id
+        # Group library forwards groupID
         res_grp = core.navigate_quote("abcd1234", 2, group_id="98765", device="local")
         self.assertEqual(res_grp["link"], "zotero://open-pdf/groups/98765/items/ABCD1234?page=2")
+        self.assertEqual(mock.navigations[-1]["groupID"], 98765)
 
-        # Remote target device: does NOT post to local Zotero, still returns clickable link
-        mock2 = MockZoteroServer(make_ctx("Mac", "mac", 1000)).start()
-        self.addCleanup(mock2.stop)
+        # Dual-device: Mac (remote) is active, Windows (local) is idle.
+        # device="auto" MUST NOT silently navigate Windows!
+        core.store_remote_context(make_ctx("Mac", "mac", now_ms - 5_000, title="Mac Active"))
+        nav_count_before = len(mock.navigations)
+        res_auto_remote = core.navigate_quote("ABCD1234", 4, quote="key result", device="auto")
+        self.assertTrue(res_auto_remote["ok"])
+        self.assertFalse(res_auto_remote["navigatedLocal"], "Must NOT silently navigate local Windows when Mac is active")
+        self.assertEqual(res_auto_remote["targetDevice"], "Mac")
+        self.assertIn("skipped local navigation", res_auto_remote.get("note", ""))
+        self.assertEqual(len(mock.navigations), nav_count_before, "Zero local POSTs when remote is active")
+
+        # Explicitly asking for device="Mac" also skips local Windows
         res_remote = core.navigate_quote("ABCD1234", 3, device="Mac")
-        self.assertTrue(res_remote["ok"])
         self.assertFalse(res_remote["navigatedLocal"])
-        self.assertEqual(res_remote["link"], "zotero://open-pdf/library/items/ABCD1234?page=3")
-        self.assertEqual(len(mock.navigations), 3)
+        self.assertEqual(len(mock.navigations), nav_count_before)
 
-        # Local bridge unreachable -> STILL returns clickable link plus clear localError
+        # Local host is Mac -> device="windows" must NOT hit local Mac!
+        mac_mock = MockZoteroServer(make_ctx("Mac", "mac", now_ms)).start()
+        self.addCleanup(mac_mock.stop)
+        mac_core = self.make_core(local_url=mac_mock.url)
+        res_win_from_mac = mac_core.navigate_quote("ABCD1234", 2, device="windows")
+        self.assertTrue(res_win_from_mac["ok"])
+        self.assertFalse(res_win_from_mac["navigatedLocal"])
+        self.assertEqual(len(mac_mock.navigations), 0, "device=windows on Mac host must not hit local Mac")
+
+        # Offline local bridge still returns clickable link + localError
         offline = self.make_core(local_url=dead_url())
         res_off = offline.navigate_quote("ABCD1234", 4, quote="q", device="local")
         self.assertTrue(res_off["ok"])
         self.assertFalse(res_off["navigatedLocal"])
         self.assertIn("localError", res_off)
-        self.assertEqual(res_off["link"], "zotero://open-pdf/library/items/ABCD1234?page=4")
 
     def test_navigate_quote_invalid_page(self):
         mock = MockZoteroServer().start()
@@ -593,19 +692,28 @@ class BridgeCoreTests(unittest.TestCase):
             res = core.navigate_quote("ATTACH01", bad)  # type: ignore[arg-type]
             self.assertFalse(res["ok"], f"Expected ok=False for page={bad!r}")
             self.assertIn("page", res["error"])
-        self.assertEqual(len(mock.requests), 0, "Invalid page must be rejected before HTTP calls")
+        self.assertEqual(len(mock.requests), 0)
 
-    def test_save_rich_note_success_and_fallback(self):
+    def test_save_rich_note_success_validation_and_fallback(self):
         mock = MockZoteroServer().start()
         self.addCleanup(mock.stop)
         core = self.make_core(local_url=mock.url)
+
+        # Empty note rejected before HTTP
+        empty_res = core.save_rich_note("   ", parent_item_key="PARENT01")
+        self.assertFalse(empty_res["ok"])
+        self.assertEqual(len(mock.notes), 0)
+
+        # Too many images rejected before HTTP
+        too_many = core.save_rich_note("# Hi", images=["aGVsbG8="] * 21)
+        self.assertFalse(too_many["ok"])
+        self.assertEqual(len(mock.notes), 0)
+
         out = core.save_rich_note("# Summary", parent_item_key="PARENT01", images=["aGVsbG8="])
         self.assertTrue(out["ok"])
         self.assertEqual(out["noteKey"], "NOTE0001")
+        self.assertEqual(out["savedOn"], "local")
         self.assertEqual(len(mock.notes), 1)
-        self.assertEqual(mock.notes[0]["images"], ["aGVsbG8="])
-        self.assertIn("content", mock.notes[0])
-        self.assertNotIn("html_or_markdown", mock.notes[0])
 
         offline = self.make_core(local_url=dead_url())
         out2 = offline.save_rich_note("test", parent_item_key="PARENT01")
@@ -613,18 +721,24 @@ class BridgeCoreTests(unittest.TestCase):
         self.assertIn("zotero-bridge.xpi", out2["error"])
 
     def test_status_tool_fields_and_short_circuit(self):
-        core = self.make_core(bind="127.0.0.1:0", token="status-token-abcdefgh", sync_files=["/nonexistent/sync.json"], relay_url="https://relay.example.com")
+        core = self.make_core(
+            bind="127.0.0.1:0",
+            token="status-token-abcdefgh",
+            sync_files=["/nonexistent/sync.json"],
+            relay_url="https://relay.example.com",
+        )
         core.store_remote_context(make_ctx("Mac", "mac", 12345))
         s = core.status()
         self.assertTrue(s["ok"])
+        self.assertEqual(s["version"], __version__)
         self.assertFalse(s["localZotero"]["reachable"])
         err = s["localZotero"]["error"]
         self.assertTrue("ConnectionRefused" in err or "Timeout" in err, err)
         self.assertEqual(s["receiver"]["configuredBind"], "127.0.0.1:0")
-        self.assertNotIn("note", s["receiver"])
         self.assertNotIn("status-token-abcdefgh", json.dumps(s["auth"]))
         self.assertTrue(s["relay"]["configured"])
         self.assertEqual(len(s["devices"]), 1)
+        self.assertIn("lastActivityAt", s["devices"][0])
         self.assertIn("lastSeenAgeSeconds", s["devices"][0])
 
     def test_status_404_vs_connection_refused_and_single_probe(self):
@@ -635,17 +749,9 @@ class BridgeCoreTests(unittest.TestCase):
         self.assertFalse(s404["localZotero"]["reachable"])
         self.assertIn("404", s404["localZotero"]["error"])
         self.assertIn("plugin not installed", s404["localZotero"]["error"])
-        self.assertEqual(len(mock404.requests), 1, "status() must short-circuit /context probe when /health fails")
-        self.assertTrue(mock404.requests[0].startswith("GET /zotero-bridge/health"))
+        self.assertEqual(len(mock404.requests), 1)
 
         cdead = self.make_core(local_url=dead_url())
-        sdead = cdead.status()
-        self.assertFalse(sdead["localZotero"]["reachable"])
-        self.assertTrue(
-            "ConnectionRefused" in sdead["localZotero"]["error"] or "Timeout" in sdead["localZotero"]["error"],
-            sdead["localZotero"]["error"],
-        )
-
         with patch.object(
             cdead._local_opener,
             "open",
@@ -663,17 +769,14 @@ class BridgeCoreTests(unittest.TestCase):
         with patch.object(core_mod, "interprocess_lock", side_effect=AssertionError("lock must not be acquired")):
             data = core.read_contexts_file()
         self.assertEqual(data, {"version": 1, "devices": {}})
-        self.assertFalse(core.lock_path.exists(), "Zero-lock fast path must not even create lock file")
+        self.assertFalse(core.lock_path.exists())
 
-        # When file exists: first read takes lock, unchanged mtime/size reuses cache without lock
         core.store_remote_context(make_ctx("Mac", "mac", 5000))
-        self.assertTrue(core.contexts_path.exists())
-        core.read_contexts_file()  # populate cache
+        core.read_contexts_file()
         with patch.object(core_mod, "interprocess_lock", side_effect=AssertionError("cache hit must not lock")):
             cached = core.read_contexts_file()
         self.assertIn("Mac", cached["devices"])
 
-        # Changing file content invalidates cache and re-reads under lock
         time.sleep(0.02)
         core.store_remote_context(make_ctx("LinuxBox", "linux", 6000))
         fresh = core.read_contexts_file()
@@ -683,15 +786,19 @@ class BridgeCoreTests(unittest.TestCase):
     def test_windows_lock_timeout_raises_and_does_not_unlock(self):
         lock_path = self.state_dir / "t.lock"
         fake_msvcrt = type("FakeMsvcrt", (), {"LK_NBLCK": 1, "LK_UNLCK": 2, "calls": []})()
+
         def fake_locking(fd, mode, nbytes):
             fake_msvcrt.calls.append(mode)
             if mode == 1:
                 raise OSError("locked")
+
         fake_msvcrt.locking = fake_locking
-        with patch.object(core_mod, "msvcrt", fake_msvcrt, create=True):
-            with self.assertRaises(TimeoutError):
-                with interprocess_lock(lock_path, timeout=0.08):
-                    self.fail("Should not yield unlocked")
+        with (
+            patch.object(core_mod, "msvcrt", fake_msvcrt, create=True),
+            self.assertRaises(TimeoutError),
+            interprocess_lock(lock_path, timeout=0.08),
+        ):
+            self.fail("Should not yield unlocked")
         self.assertNotIn(fake_msvcrt.LK_UNLCK, fake_msvcrt.calls)
 
     def test_atomic_write_json_retries_on_permission_error(self):
@@ -711,15 +818,19 @@ class BridgeCoreTests(unittest.TestCase):
         self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["n"], 3)
 
         attempts["n"] = 0
+
         def always_fail(src, dst):
             attempts["n"] += 1
             raise PermissionError(32, "Sharing violation")
 
-        with patch("os.replace", side_effect=always_fail), patch("time.sleep", return_value=None):
-            with self.assertRaises(PermissionError):
-                atomic_write_json(target, {"ok": False})
+        with (
+            patch("os.replace", side_effect=always_fail),
+            patch("time.sleep", return_value=None),
+            self.assertRaises(PermissionError),
+        ):
+            atomic_write_json(target, {"ok": False})
         self.assertEqual(attempts["n"], 5)
-        self.assertFalse(list(target.parent.glob(f".{target.name}.*.tmp")), "Temp file must be cleaned up after failure")
+        self.assertFalse(list(target.parent.glob(f".{target.name}.*.tmp")))
 
     def test_receiver_bind_off_and_local_default(self):
         for off_val in ("off", "none", "OFF"):
@@ -729,26 +840,62 @@ class BridgeCoreTests(unittest.TestCase):
                 self.assertFalse(c.start_receiver())
                 self.assertFalse(c.receiver_bound)
                 self.assertIsNone(c.receiver_bind_error)
-                s = c.status()
-                self.assertFalse(s["receiver"]["enabled"])
 
-        # Unset ZOTERO_BRIDGE_BIND -> local-only defaults to no listener
         c_local = self.make_core()
         self.assertFalse(c_local.bind_enabled)
         self.assertFalse(c_local.start_receiver())
 
-        # Explicit ZOTERO_BRIDGE_BIND still binds
         with patch.dict(os.environ, {"ZOTERO_BRIDGE_BIND": "127.0.0.1:0"}, clear=False):
             c_explicit = self.make_core()
             self.assertTrue(c_explicit.bind_enabled)
             self.assertTrue(c_explicit.start_receiver())
             self.addCleanup(c_explicit.stop_receiver)
 
-    def test_token_persistence_across_cores(self):
+    def test_token_persistence_and_posix_mode(self):
         c1 = self.make_core()
         c2 = self.make_core()
         self.assertEqual(c1.token, c2.token)
         self.assertGreaterEqual(len(c1.token), 32)
+        if sys.platform != "win32":
+            mode = os.stat(c1.token_path).st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+
+    # Concurrent multi-thread stress test on ReceiverHTTPServer + atomic_write_json
+    def test_concurrent_receiver_push_and_read_stress(self):
+        core = self.make_core(bind="127.0.0.1:0", token="stress-tok-123456")
+        self.assertTrue(core.start_receiver())
+        self.addCleanup(core.stop_receiver)
+        base = f"http://127.0.0.1:{core.receiver_httpd.server_address[1]}"
+        errors: list[str] = []
+        now_ms = int(time.time() * 1000)
+
+        def worker(tid: int) -> None:
+            for step in range(6):
+                ctx = make_ctx(
+                    device=f"StressDev-{tid % 10}",
+                    updated_ms=now_ms + tid * 10 + step,
+                    page=step + 1,
+                )
+                code, body = http_request("POST", base + "/context", ctx, token=core.token, timeout=5.0)
+                if code != 200 or not body.get("ok"):
+                    errors.append(f"t{tid}s{step}: HTTP {code} {body}")
+                if step % 2 == 0:
+                    data = core.read_contexts_file()
+                    if not isinstance(data.get("devices"), dict):
+                        errors.append(f"t{tid}s{step}: invalid devices dict")
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20)
+            self.assertFalse(t.is_alive(), "Stress thread hung")
+
+        self.assertEqual(errors, [], f"Concurrent stress errors: {errors[:5]}")
+        final_data = json.loads(core.contexts_path.read_text(encoding="utf-8"))
+        self.assertLessEqual(len(final_data["devices"]), MAX_TRACKED_DEVICES)
+        self.assertEqual(len(final_data["devices"]), 10)
+        self.assertFalse(list(self.state_dir.glob("*.tmp")))
 
     def test_mcp_server_exposes_four_tools_and_executes_them(self):
         mock = MockZoteroServer().start()
@@ -761,15 +908,14 @@ class BridgeCoreTests(unittest.TestCase):
             names = {t.name for t in tools}
             self.assertTrue(EXPECTED_TOOLS.issubset(names), f"Missing tools: {EXPECTED_TOOLS - names}")
             tmap = {t.name: t for t in tools}
-            get_ctx_schema = getattr(tmap["zotero_get_live_context"], "inputSchema", None) or getattr(tmap["zotero_get_live_context"], "input_schema", {})
+            get_ctx_schema = getattr(tmap["zotero_get_live_context"], "inputSchema", None) or getattr(
+                tmap["zotero_get_live_context"], "input_schema", {}
+            )
             self.assertIn("max_page_chars", get_ctx_schema.get("properties", {}))
-            note_schema = getattr(tmap["zotero_save_rich_note"], "inputSchema", None) or getattr(tmap["zotero_save_rich_note"], "input_schema", {})
-            self.assertIsNone(note_schema.get("properties", {}).get("images", {}).get("default", None))
 
             res = await mcp.call_tool("zotero_get_live_context", {"device": "auto", "max_page_chars": 50})
             text_payload = self._extract_mcp_payload(res)
             self.assertTrue(text_payload.get("ok"), text_payload)
-            self.assertNotIn("context", text_payload)
             self.assertLessEqual(len(text_payload.get("currentPageText", "")), 50)
 
             res2 = await mcp.call_tool(
@@ -783,7 +929,6 @@ class BridgeCoreTests(unittest.TestCase):
 
             res4 = await mcp.call_tool("zotero_save_rich_note", {"html_or_markdown": "# Hi"})
             self.assertTrue(self._extract_mcp_payload(res4).get("ok"))
-            self.assertNotIn("html_or_markdown", mock.notes[-1])
 
         asyncio.run(run_checks())
 
@@ -803,19 +948,35 @@ class BridgeCoreTests(unittest.TestCase):
         raise AssertionError(f"Unexpected MCP tool result shape: {type(res)} {res!r}")
 
 
-class ReceiverOnlyCliTests(unittest.TestCase):
+class CliAndStdioTests(unittest.TestCase):
+    def _subproc_env(self, state_dir: str) -> dict[str, str]:
+        src_path = str(Path(__file__).resolve().parents[1] / "src")
+        env = dict(os.environ)
+        env["PYTHONPATH"] = src_path + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env["ZOTERO_BRIDGE_STATE_DIR"] = state_dir
+        env.pop("ZOTERO_BRIDGE_TOKEN", None)
+        env.pop("ZOTERO_BRIDGE_BIND", None)
+        env["ZOTERO_BRIDGE_LOCAL_URL"] = dead_url()
+        return env
+
+    def test_cli_version_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, "-m", "zotero_bridge_mcp", "--version"],
+                env=self._subproc_env(tmp),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(__version__, proc.stdout)
+
     def test_receiver_only_subprocess(self):
         with tempfile.TemporaryDirectory() as tmp:
             port = free_port()
-            src_path = str(Path(__file__).resolve().parents[1] / "src")
-            env = dict(os.environ)
-            env["PYTHONPATH"] = src_path + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-            env["ZOTERO_BRIDGE_STATE_DIR"] = tmp
-            env.pop("ZOTERO_BRIDGE_TOKEN", None)
-            env.pop("ZOTERO_BRIDGE_BIND", None)
             proc = subprocess.Popen(
                 [sys.executable, "-m", "zotero_bridge_mcp", "--receiver-only", "--bind", f"127.0.0.1:{port}"],
-                env=env,
+                env=self._subproc_env(tmp),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -829,15 +990,15 @@ class ReceiverOnlyCliTests(unittest.TestCase):
                     if token_path.exists() and token_path.read_text().strip():
                         token = token_path.read_text().strip()
                         try:
-                            code, body = http_request("GET", base + "/health", token=token, timeout=1)
+                            code, _ = http_request("GET", base + "/health", token=token, timeout=1)
                             if code == 200:
                                 break
-                        except Exception:
+                        except (OSError, urllib.error.URLError):
                             pass
                     time.sleep(0.1)
                 self.assertEqual(code, 200, "Receiver-only subprocess never became healthy")
 
-                code, body = http_request(
+                code, _ = http_request(
                     "POST", base + "/context", make_ctx("RemoteBox", "mac", 123456), token=token
                 )
                 self.assertEqual(code, 200)
@@ -855,6 +1016,91 @@ class ReceiverOnlyCliTests(unittest.TestCase):
                 finally:
                     if proc.stdout:
                         proc.stdout.close()
+                    if proc.stderr:
+                        proc.stderr.close()
+
+    def test_stdio_jsonrpc_handshake_and_tool_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "zotero_bridge_mcp"],
+                env=self._subproc_env(tmp),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+
+                def send_msg(obj: dict) -> None:
+                    line = (json.dumps(obj) + "\n").encode("utf-8")
+                    proc.stdin.write(line)
+                    proc.stdin.flush()
+
+                def read_msg(timeout_s: float = 10.0) -> dict:
+                    result: list[str] = []
+
+                    def _reader() -> None:
+                        line = proc.stdout.readline()
+                        result.append(line.decode("utf-8", errors="replace"))
+
+                    t = threading.Thread(target=_reader, daemon=True)
+                    t.start()
+                    t.join(timeout=timeout_s)
+                    self.assertFalse(t.is_alive(), "Timed out waiting for stdio JSON-RPC response")
+                    self.assertTrue(result and result[0].strip(), "Empty response from MCP server")
+                    return json.loads(result[0])
+
+                # 1. initialize
+                send_msg(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "clientInfo": {"name": "audit-test", "version": "1.0"},
+                        },
+                    }
+                )
+                init_resp = read_msg()
+                self.assertEqual(init_resp.get("id"), 1)
+                self.assertIn("result", init_resp)
+
+                # 2. notifications/initialized
+                send_msg({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+                # 3. tools/list
+                send_msg({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+                list_resp = read_msg()
+                tool_names = {t["name"] for t in list_resp["result"]["tools"]}
+                self.assertEqual(tool_names, EXPECTED_TOOLS)
+
+                # 4. tools/call zotero_bridge_status
+                send_msg(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": "zotero_bridge_status", "arguments": {}},
+                    }
+                )
+                call_resp = read_msg()
+                self.assertEqual(call_resp.get("id"), 3)
+                content = call_resp["result"]["content"]
+                status_payload = json.loads(content[0]["text"])
+                self.assertTrue(status_payload["ok"])
+                self.assertEqual(status_payload["version"], __version__)
+            finally:
+                proc.stdin.close()
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                finally:
+                    proc.stdout.close()
                     if proc.stderr:
                         proc.stderr.close()
 

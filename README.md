@@ -23,7 +23,7 @@
 ### 复制给 Agent 一键配置
 
 ```text
-请先定位仓库 https://github.com/LemonTeaCHE/zotero-agent.git，并完整阅读其中的 README.md。
+请先定位仓库 https://github.com/LemonTeaCHE/ltc-zotero-bridge.git，并完整阅读其中的 README.md。
 请按 README 的「快速开始（本机使用）」路径帮我完成本机安装，并在需要我手动操作时清晰引导我：
 1. 安装依赖与 `zotero-cli`（注意：只使用 `zotero-cli`，不要注册或挂载上游 MCP 服务），并按 README 配置好 `zotero-bridge-mcp` 与仓库内技能（必要时提醒我重启客户端）。
 2. 引导我在 Zotero 7+ 中开启本地 API，并安装仓库插件（xpi）。
@@ -34,7 +34,7 @@
 1. **安装插件**
 
    在 Zotero 中打开「工具 → 插件 → 齿轮 → 从文件安装附加组件」，选择 `dist/zotero-bridge.xpi`。
-   浏览器访问 `http://127.0.0.1:23119/zotero-bridge/health`，返回包含 `ok: true` 即生效。
+   终端执行 `curl http://127.0.0.1:23119/zotero-bridge/health`（Windows PowerShell 可用 `Invoke-RestMethod http://127.0.0.1:23119/zotero-bridge/health`），返回包含 `ok: true` 即生效（Zotero 11 本地服务器默认拦截浏览器直访）。
 
 2. **安装桥接 MCP**
 
@@ -46,14 +46,14 @@
 
    将下面配置加入客户端的 `mcpServers`（把 `command` 换成仓库实际路径；本机使用保持 `ZOTERO_BRIDGE_BIND: "off"`，不监听额外端口）：
 
-   - Windows：`D:\path\to\zotero-agent\mcp-server\.venv\Scripts\zotero-bridge-mcp.exe`
-   - macOS：`/path/to/zotero-agent/mcp-server/.venv/bin/zotero-bridge-mcp`
+   - Windows：`D:\path\to\ltc-zotero-bridge\mcp-server\.venv\Scripts\zotero-bridge-mcp.exe`
+   - macOS：`/path/to/ltc-zotero-bridge/mcp-server/.venv/bin/zotero-bridge-mcp`
 
    ```json
    {
      "mcpServers": {
        "zotero-bridge-mcp": {
-         "command": "D:\\path\\to\\zotero-agent\\mcp-server\\.venv\\Scripts\\zotero-bridge-mcp.exe",
+         "command": "D:\\path\\to\\ltc-zotero-bridge\\mcp-server\\.venv\\Scripts\\zotero-bridge-mcp.exe",
          "args": [],
          "env": {
            "ZOTERO_BRIDGE_BIND": "off",
@@ -84,7 +84,7 @@
 ### 复制给 Agent 一键配置
 
 ```text
-请先定位仓库 https://github.com/LemonTeaCHE/zotero-agent.git，并完整阅读其中的 README.md。
+请先定位仓库 https://github.com/LemonTeaCHE/ltc-zotero-bridge.git，并完整阅读其中的 README.md。
 请先判断你当前运行在【宿主机】还是【阅读端】（不确定就问我），按 README 的「跨设备同步」Tailscale 路径配置你这一侧（按需完成依赖、`zotero-cli`、MCP 与技能、接收端口/防火墙放行，只挂载 `zotero-bridge-mcp` 不挂载上游 MCP），需要另一端配合的步骤请明确告诉我。
 引导我完成两端 Tailscale 登录与网段代理绕过（直连），以及 Zotero 插件安装、本地 API 开启和推送设置，并点击 **Test Push** 确认成功。
 最后调用 `zotero_get_live_context(device="auto")` 实测能自动读取阅读端实时页码与划词（可让我翻页或选中一句话再验证一次），全部通过后告诉我跨设备链路已打通。
@@ -108,7 +108,7 @@
    - `Remote push URL`：`http://<宿主机Tailscale-IP>:23125/context`
    - `Remote Bearer token`：宿主机 `~/.zotero-bridge/token` 文件里的内容
 
-   点 **Save Settings** 保存，再点 **Test Push** 返回 `ok: true` 即完成。之后 `device="auto"` 会按真实翻页/划词时间自动跟随当前活跃设备。
+   点 **Test Push**（会自动保存并去空格/去除多余 `Bearer ` 前缀），状态显示 `Connected` 即完成。之后 `device="auto"` 会按真实翻页/划词时间自动跟随当前活跃设备。
 
 如不使用 Tailscale，也可按需改用 `relay/`（Cloudflare Worker 中继）或同步目录 JSON（插件 `Sync file path` + 宿主机环境变量 `ZOTERO_BRIDGE_SYNC_FILES`）。
 
@@ -125,6 +125,15 @@
 # 打包插件，输出 dist/zotero-bridge.xpi
 python plugin/build.py
 
-# 运行 MCP 测试
+# 运行插件与中继测试
+node tests/test_bridge_vm.js
+node tests/test_relay.mjs
+
+# 运行 MCP 测试与静态检查
 cd mcp-server && uv run --no-sync python -m unittest discover -s tests -v
+uvx ruff check mcp-server/src mcp-server/tests
 ```
+
+## License
+
+[MIT](LICENSE)

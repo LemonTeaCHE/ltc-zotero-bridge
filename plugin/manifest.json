@@ -1,20 +1,21 @@
 {
   "manifest_version": 2,
   "name": "Zotero Bridge",
-  "version": "0.3.1",
-  "description": "Headless local context, quote navigation and rich note bridge between Zotero and MCP-compatible agents. No chat UI or subprocesses.",
-  "id": "zotero-bridge@zotero-agent",
+  "version": "0.4.0",
+  "author": "LTChe",
+  "description": "Headless local reading context, quote navigation, and rich note bridge between Zotero and MCP-compatible agents.",
+  "id": "zotero-bridge@ltc-zotero-bridge",
   "strict_min_version": "7.0",
   "strict_max_version": "*",
-  "homepage_url": "https://example.com/zotero-bridge",
+  "homepage_url": "https://github.com/LemonTeaCHE/ltc-zotero-bridge",
   "icons": {
     "48": "icon.svg",
     "96": "icon.svg"
   },
   "applications": {
     "zotero": {
-      "id": "zotero-bridge@zotero-agent",
-      "update_url": "https://example.com/zotero-bridge/updates.json",
+      "id": "zotero-bridge@ltc-zotero-bridge",
+      "update_url": "https://raw.githubusercontent.com/LemonTeaCHE/ltc-zotero-bridge/main/updates.json",
       "strict_min_version": "7.0",
       "strict_max_version": "*"
     }
