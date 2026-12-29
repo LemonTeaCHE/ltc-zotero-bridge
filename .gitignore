@@ -1,0 +1,25 @@
+# Python virtual environments & caches
+.venv/
+**/.venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+
+# Node / Cloudflare / OS
+node_modules/
+.wrangler/
+.DS_Store
+Thumbs.db
+
+# Local secrets & state
+.env
+.env.*
+token
+remote-contexts.json
+*.lock
+!mcp-server/uv.lock
+
+# Keep built plugin package tracked for direct install
+!dist/zotero-bridge.xpi

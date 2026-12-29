@@ -1,0 +1,15 @@
+name = "zotero-bridge-relay"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+# 1) Create KV namespace:  npx wrangler kv namespace create CONTEXT_KV
+# 2) Uncomment and paste the returned id below:
+# [[kv_namespaces]]
+# binding = "CONTEXT_KV"
+# id = "<your-kv-namespace-id>"
+
+# 3) Set the shared Bearer secret (do NOT put it in plaintext vars):
+#    npx wrangler secret put RELAY_TOKEN
+#    Use the SAME secret in Zotero plugin Settings -> Zotero Bridge -> remoteToken
+#    and in the receiving zotero-bridge-mcp env ZOTERO_BRIDGE_RELAY_TOKEN (or ZOTERO_BRIDGE_TOKEN).

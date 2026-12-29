@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zotero-bridge-mcp"
+version = "0.1.0"
+description = "Thin MCP server and multi-device context receiver for the Zotero Bridge plugin."
+readme = { text = "Zotero Bridge MCP server and multi-device context receiver.", content-type = "text/plain" }
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.12",
+]
+
+[project.scripts]
+zotero-bridge-mcp = "zotero_bridge_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.uv]
+package = true
