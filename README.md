@@ -66,15 +66,15 @@
 
 4. **安装技能**
 
-   将 `skills/zotero-cli` 与 `skills/zotero-research` 复制到你的 Agent 技能目录。在仓库根目录执行一行命令：
+   将 `skills/zotero-bridge` 复制到你的 Agent 技能目录。在仓库根目录执行一行命令：
 
    macOS / Linux：
 
    ```bash
-   mkdir -p ~/.agents/skills && cp -R skills/zotero-cli skills/zotero-research ~/.agents/skills/
+   mkdir -p ~/.agents/skills && cp -R skills/zotero-bridge ~/.agents/skills/
    ```
 
-   Windows PowerShell：`New-Item -ItemType Directory -Force "$HOME/.agents/skills" | Out-Null; Copy-Item -Recurse -Force skills/zotero-cli, skills/zotero-research "$HOME/.agents/skills/"`
+   Windows PowerShell：`New-Item -ItemType Directory -Force "$HOME/.agents/skills" | Out-Null; Copy-Item -Recurse -Force skills/zotero-bridge "$HOME/.agents/skills/"`
 
 
 ## 跨设备同步（如 Mac 阅读 → Windows 宿主机）
