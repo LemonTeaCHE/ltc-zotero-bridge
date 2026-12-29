@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Zotero Bridge",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Headless local context, quote navigation and rich note bridge between Zotero and MCP-compatible agents. No chat UI or subprocesses.",
   "id": "zotero-bridge@zotero-agent",
   "strict_min_version": "7.0",

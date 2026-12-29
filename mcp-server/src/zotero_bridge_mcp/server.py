@@ -34,7 +34,7 @@ def build_mcp_server(core: BridgeCore) -> MCPServer:
         """Get the live Zotero reading context (open PDF, pageIndex/pageNumber/pageLabel, selectionText,
         selected annotations, current page text excerpt) from local Zotero or remote-pushed devices.
 
-        device="auto" picks the most recently active device by updatedAt timestamp; pass e.g. "Mac" or
+        device="auto" picks the most recently active device by lastActivityAt (falling back to updatedAt); pass e.g. "Mac" or
         "Windows" to override. max_page_chars caps currentPageText length (0..16000, default 4000).
         """
         return await asyncio.to_thread(

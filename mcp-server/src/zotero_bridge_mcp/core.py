@@ -45,18 +45,17 @@ _PLATFORM_ALIASES = {
 }
 
 
-def context_timestamp_ms(ctx: dict[str, Any]) -> int:
-    """Extract epoch milliseconds from a context payload."""
-    for key in ("updatedAtMs", "updatedAtEpochMs", "timestampMs"):
-        val = ctx.get(key)
-        if isinstance(val, (int, float)) and val > 0:
-            return int(val if val > 1e11 else val * 1000)
-    raw = ctx.get("updatedAt") or ctx.get("timestamp") or ctx.get("createdAt")
-    if raw is not None:
-        s = str(raw).strip()
+def _coerce_timestamp_ms(val: Any) -> int | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)) and val > 0:
+        return int(val if val > 1e11 else val * 1000)
+    if isinstance(val, str) and val.strip():
+        s = val.strip()
         try:
             num = float(s)
-            return int(num if num > 1e11 else num * 1000)
+            if num > 0:
+                return int(num if num > 1e11 else num * 1000)
         except ValueError:
             pass
         try:
@@ -65,11 +64,42 @@ def context_timestamp_ms(ctx: dict[str, Any]) -> int:
                 dt = dt.replace(tzinfo=timezone.utc)
             return int(dt.timestamp() * 1000)
         except ValueError:
-            pass
+            return None
+    return None
+
+
+def _extract_timestamp_ms(ctx: dict[str, Any]) -> int:
+    """Extract real user-activity epoch ms for arbitration.
+
+    Prioritizes lastActivityAtMs / lastActivityAt, then falls back to updatedAtMs / updatedAt.
+    Never uses fetchedAt (passive fetch time) or time.time() when a real timestamp exists.
+    Future timestamps are clamped to now + 5000ms to tolerate slight clock skew.
+    """
+    if not isinstance(ctx, dict):
+        return 0
+    for key in (
+        "lastActivityAtMs",
+        "lastActivityAt",
+        "updatedAtMs",
+        "updatedAtEpochMs",
+        "timestampMs",
+        "updatedAt",
+        "timestamp",
+        "createdAt",
+    ):
+        ms = _coerce_timestamp_ms(ctx.get(key))
+        if ms and ms > 0:
+            now_ms = int(time.time() * 1000)
+            return min(ms, now_ms + 5000)
     recv = ctx.get("_receivedAtMs")
-    if isinstance(recv, (int, float)) and recv > 0:
+    if isinstance(recv, (int, float)) and not isinstance(recv, bool) and recv > 0:
         return int(recv)
     return 0
+
+
+def context_timestamp_ms(ctx: dict[str, Any]) -> int:
+    """Extract real user-activity epoch milliseconds from a context payload."""
+    return _extract_timestamp_ms(ctx)
 
 
 @contextmanager
@@ -333,6 +363,13 @@ class BridgeCore:
                 # Avoid clobbering a newer context with an older delayed push
                 if existing is None or incoming_ts >= existing_ts:
                     stored = dict(incoming)
+                    # Preserve pushed activity timestamps (clamping future clock skew) and
+                    # record arrival time separately from real activity time.
+                    max_activity_ms = now_ms + 5000
+                    for ts_key in ("lastActivityAtMs", "updatedAtMs", "updatedAtEpochMs"):
+                        v = stored.get(ts_key)
+                        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > max_activity_ms:
+                            stored[ts_key] = max_activity_ms
                     stored["_receivedAtMs"] = now_ms
                     stored["_origin"] = origin
                     devices[cname] = stored
@@ -559,6 +596,8 @@ class BridgeCore:
 
     # ---- Context sources & arbitration ----
 
+    _extract_timestamp_ms = staticmethod(_extract_timestamp_ms)
+
     @staticmethod
     def _clamp_page_chars(value: Any) -> int:
         if isinstance(value, bool):
@@ -728,6 +767,7 @@ class BridgeCore:
         pdf = ctx.get("pdf") or {}
         title = ctx.get("title") or pdf.get("title") or ""
         sel = ctx.get("selectionText") or ""
+        recv_ms = cand.get("_received_ms") or ts
         return {
             "deviceName": ctx.get("deviceName") or key,
             "platform": ctx.get("platform"),
@@ -735,6 +775,7 @@ class BridgeCore:
             "updatedAt": ctx.get("updatedAt"),
             "updatedAtMs": ts,
             "ageSeconds": round(max(0, now_ms - ts) / 1000.0, 1) if ts else None,
+            "lastSeenAgeSeconds": round(max(0, now_ms - recv_ms) / 1000.0, 1) if recv_ms else None,
             "activeTitle": title or None,
             "pageLabel": ctx.get("pageLabel") or pdf.get("pageLabel"),
             "selectionPreview": (sel[:120] + "…") if len(sel) > 120 else (sel or None),

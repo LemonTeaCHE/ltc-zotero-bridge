@@ -307,6 +307,144 @@ class BridgeCoreTests(unittest.TestCase):
         self.assertFalse(out5["ok"])
         self.assertIn("devices", out5)
 
+    # Multi-device real lastActivityAt arbitration (idle local vs active remote push)
+    @staticmethod
+    def _iso(ms: int) -> str:
+        from datetime import datetime, timezone
+
+        return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def _push_via_http(self, core: BridgeCore, ctx: dict) -> None:
+        self.assertTrue(core.start_receiver())
+        self.addCleanup(core.stop_receiver)
+        base = f"http://127.0.0.1:{core.receiver_httpd.server_address[1]}"
+        code, body = http_request("POST", base + "/context", ctx, token=core.token)
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+
+    def test_idle_local_vs_active_mac_push_auto_selects_mac(self):
+        now_ms = int(time.time() * 1000)
+        local_idle_ms = now_ms - 600_000
+        local_ctx = make_ctx(
+            "Windows", "win", local_idle_ms,
+            lastActivityAt=self._iso(local_idle_ms),
+            lastActivityAtMs=local_idle_ms,
+            # Deliberately keep fresh passive-fetch timestamps to prove they never win over lastActivityAtMs
+            updatedAt=self._iso(now_ms),
+            updatedAtMs=now_ms,
+            fetchedAt=self._iso(now_ms),
+        )
+        mock = MockZoteroServer(local_ctx).start()
+        self.addCleanup(mock.stop)
+        core = self.make_core(local_url=mock.url, bind="127.0.0.1:0", token="tok-auto-1")
+
+        mac_activity_ms = now_ms - 15_000
+        mac_push = make_ctx(
+            "Mac", "mac", now_ms - 120_000,
+            lastActivityAt=self._iso(mac_activity_ms),
+            lastActivityAtMs=mac_activity_ms,
+            title="Mac Active Paper",
+        )
+        self._push_via_http(core, mac_push)
+
+        # Verify ingestion preserves pushed lastActivityAtMs and records arrival time separately
+        stored = core.read_contexts_file()["devices"]["Mac"]
+        self.assertEqual(stored["lastActivityAtMs"], mac_activity_ms)
+        self.assertAlmostEqual(stored["_receivedAtMs"] / 1000.0, now_ms / 1000.0, delta=5.0)
+
+        st = core.status()
+        mac_summary = next(d for d in st["devices"] if d["deviceName"] == "Mac")
+        self.assertAlmostEqual(mac_summary["ageSeconds"], 15.0, delta=3.0)
+        self.assertLess(mac_summary["lastSeenAgeSeconds"], 5.0)
+
+        out = core.get_live_context(device="auto")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["source"]["deviceName"], "Mac")
+        self.assertEqual(out["source"]["via"], "remote-push")
+        self.assertEqual(out["title"], "Mac Active Paper")
+
+    def test_active_local_vs_older_mac_push_auto_selects_windows(self):
+        now_ms = int(time.time() * 1000)
+        local_active_ms = now_ms - 1_000
+        local_ctx = make_ctx(
+            "Windows", "win", local_active_ms,
+            lastActivityAt=self._iso(local_active_ms),
+            lastActivityAtMs=local_active_ms,
+        )
+        mock = MockZoteroServer(local_ctx).start()
+        self.addCleanup(mock.stop)
+        core = self.make_core(local_url=mock.url, bind="127.0.0.1:0", token="tok-auto-2")
+
+        mac_activity_ms = now_ms - 15_000
+        mac_push = make_ctx(
+            "Mac", "mac", mac_activity_ms,
+            lastActivityAt=self._iso(mac_activity_ms),
+            lastActivityAtMs=mac_activity_ms,
+        )
+        self._push_via_http(core, mac_push)
+
+        out = core.get_live_context(device="auto")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["source"]["deviceName"], "Windows")
+        self.assertEqual(out["source"]["via"], "local-http")
+
+    def test_repeated_passive_reads_idle_local_do_not_beat_active_mac(self):
+        now_ms = int(time.time() * 1000)
+        local_idle_ms = now_ms - 600_000
+        base_local = make_ctx(
+            "Windows", "win", local_idle_ms,
+            lastActivityAt=self._iso(local_idle_ms),
+            lastActivityAtMs=local_idle_ms,
+        )
+        mock = MockZoteroServer(base_local).start()
+        self.addCleanup(mock.stop)
+        core = self.make_core(local_url=mock.url, bind="127.0.0.1:0", token="tok-auto-3")
+
+        mac_activity_ms = now_ms - 15_000
+        mac_push = make_ctx(
+            "Mac", "mac", mac_activity_ms,
+            lastActivityAt=self._iso(mac_activity_ms),
+            lastActivityAtMs=mac_activity_ms,
+        )
+        self._push_via_http(core, mac_push)
+
+        for i in range(5):
+            # Simulate each passive GET stamping a brand-new fetch/updatedAt timestamp
+            fetch_now = int(time.time() * 1000)
+            mock.local_ctx = {
+                **base_local,
+                "updatedAtMs": fetch_now,
+                "updatedAt": self._iso(fetch_now),
+                "fetchedAt": self._iso(fetch_now),
+            }
+            out = core.get_live_context(device="auto")
+            self.assertEqual(out["source"]["deviceName"], "Mac", f"Passive read #{i} must not beat Mac")
+            time.sleep(0.03)
+
+    def test_timestamp_priority_and_future_skew_clamp(self):
+        now_ms = int(time.time() * 1000)
+        ts = core_mod.context_timestamp_ms({
+            "lastActivityAtMs": now_ms - 1000,
+            "updatedAtMs": now_ms,
+            "fetchedAt": self._iso(now_ms),
+        })
+        self.assertEqual(ts, now_ms - 1000)
+
+        # ISO lastActivityAt fallback when lastActivityAtMs is absent
+        ts_iso = core_mod.context_timestamp_ms({
+            "lastActivityAt": self._iso(now_ms - 2000),
+            "updatedAtMs": now_ms,
+        })
+        self.assertEqual(ts_iso, now_ms - 2000)
+
+        # Far-future timestamp is clamped to now + 5000ms on ingestion and extraction
+        core = self.make_core()
+        future_ms = now_ms + 3_600_000
+        core.store_remote_context(make_ctx("MacFuture", "mac", future_ms, lastActivityAtMs=future_ms))
+        stored = core.read_contexts_file()["devices"]["MacFuture"]
+        self.assertLessEqual(stored["lastActivityAtMs"], int(time.time() * 1000) + 5000)
+        self.assertLessEqual(core_mod.context_timestamp_ms(stored), int(time.time() * 1000) + 5000)
+
     # 4. Multi-instance EADDRINUSE graceful fallback sharing remote-contexts.json
     def test_eaddrinuse_fallback_shares_state(self):
         port = free_port()

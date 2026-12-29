@@ -425,9 +425,9 @@ var ZoteroBridge = (() => {
   class Bridge {
     constructor(init) {
       this.id = init.id;
-      this.version = init.version || "0.3.0";
+      this.version = init.version || "0.3.1";
       this.rootURI = init.rootURI || "";
-      this.windows = new Map(); // window -> { treeListeners: [...], origLoadURI, wrappedLoadURI }
+      this.windows = new Map(); // window -> { treeListeners, interactionListeners, origLoadURI, wrappedLoadURI }
       this.selections = new Map(); // reader itemID -> { text, pageIndex, pageLabel, updatedAtMs }
       this.pageTextCache = new Map(); // `${itemID}:${pageIndex}` -> string (LRU, max 50)
       this.annotationCountCache = new Map(); // `${itemID}:${annCount}:${pageIndex}` -> count
@@ -446,6 +446,9 @@ var ZoteroBridge = (() => {
       this.paneCleanups = new Set();
       this.shuttingDown = false;
       this._starting = false;
+      this.lastActivityAtMs = Date.now();
+      this.lastObservedSignature = null;
+      this.lastInteractionTouchMs = 0;
     }
 
     // ---- Lifecycle ----
@@ -461,6 +464,9 @@ var ZoteroBridge = (() => {
     async startup() {
       this.shuttingDown = false;
       this._starting = true;
+      this.lastActivityAtMs = Date.now();
+      this.lastObservedSignature = null;
+      this.lastInteractionTouchMs = 0;
       try {
         this.registerEndpoints();
         await this.ensureLocalServer();
@@ -573,16 +579,47 @@ var ZoteroBridge = (() => {
       this.startPollingOn(win);
     }
 
+    touchActivity(ts = Date.now()) {
+      if (this.shuttingDown) return;
+      const n = Number(ts);
+      if (Number.isFinite(n) && n > 0) {
+        this.lastActivityAtMs = Math.max(this.lastActivityAtMs || 0, n);
+      }
+    }
+
+    touchInteractionActivity() {
+      const now = Date.now();
+      if (now - (this.lastInteractionTouchMs || 0) < 1000) return;
+      this.lastInteractionTouchMs = now;
+      this.touchActivity(now);
+    }
+
     onMainWindowLoad(win) {
       if (!win || this.shuttingDown || this.windows.has(win)) return;
       const treeListeners = [];
       for (const id of ["zotero-items-tree", "zotero-collections-tree"]) {
         const tree = win.document && win.document.getElementById(id);
         if (tree) {
-          const fn = () => this.onContextSignal(true);
+          const fn = () => {
+            this.touchActivity();
+            this.onContextSignal(true);
+          };
           tree.addEventListener("select", fn);
           treeListeners.push(() => tree.removeEventListener("select", fn));
         }
+      }
+
+      const interactionListeners = [];
+      const onInteract = () => this.touchInteractionActivity();
+      for (const type of ["focus", "pointerup", "keydown"]) {
+        try {
+          win.addEventListener(type, onInteract, { passive: true });
+          interactionListeners.push(() => {
+            try {
+              win.removeEventListener(type, onInteract, false);
+            } catch (e) {}
+          });
+        } catch (e) {}
       }
 
       let origLoadURI = null;
@@ -602,7 +639,7 @@ var ZoteroBridge = (() => {
         };
         win.ZoteroPane.loadURI = wrappedLoadURI;
       }
-      this.windows.set(win, { treeListeners, origLoadURI, wrappedLoadURI });
+      this.windows.set(win, { treeListeners, interactionListeners, origLoadURI, wrappedLoadURI });
       this.syncPollingState();
     }
 
@@ -611,6 +648,11 @@ var ZoteroBridge = (() => {
       if (!rec) {
         this.syncPollingState();
         return;
+      }
+      for (const off of (rec.interactionListeners || []).splice(0)) {
+        try {
+          off();
+        } catch (e) {}
       }
       for (const off of rec.treeListeners.splice(0)) {
         try {
@@ -675,6 +717,7 @@ var ZoteroBridge = (() => {
 
     onPopup = (event) => {
       try {
+        this.touchActivity();
         const ann = event.params?.annotation;
         const text = ann?.text?.trim();
         const item = event.reader?._item;
@@ -704,6 +747,11 @@ var ZoteroBridge = (() => {
       this.notifierID = Zotero.Notifier.registerObserver(
         {
           notify: (event, type) => {
+            // Only real user tab/selection events count as reading activity; background
+            // library sync emits item/collection modify/add/delete which must NOT bump activity.
+            if (type === "tab" || event === "select") {
+              this.touchActivity();
+            }
             if (event === "select" || type === "tab" || type === "item" || type === "collection") {
               this.onContextSignal(type === "item" && event !== "add");
             }
@@ -985,6 +1033,46 @@ var ZoteroBridge = (() => {
         }
       } catch (e) {}
 
+      // Lightweight state signature: silent reader scroll/page changes that never emit
+      // window or notifier events are still caught here. Passive re-reads with identical
+      // state NEVER bump lastActivityAtMs.
+      let selectedAnnKeys = "";
+      let selectedItemKeys = "";
+      let selectedCollKey = "";
+      try {
+        const zp = win?.ZoteroPane;
+        if (activeTabType === "reader" && activeReader) {
+          selectedAnnKeys = Array.from(activeReader._internalReader?._state?.selectedAnnotationIDs || []).join(",");
+        } else {
+          selectedAnnKeys = (ctx.selectedAnnotations || []).map((a) => a.key).join(",");
+        }
+        selectedItemKeys = (zp?.getSelectedItems?.() || []).map((it) => it.key).join(",");
+        selectedCollKey = (zp?.getSelectedCollections?.() || []).map((c) => c.key).join(",");
+      } catch (e) {}
+
+      const observedSig = [
+        activeTabType,
+        ctx.itemKey || "",
+        ctx.attachmentKey || "",
+        ctx.pageIndex ?? "",
+        ctx.selectionUpdatedAt || "",
+        selectedAnnKeys,
+        selectedItemKeys,
+        selectedCollKey,
+      ].join("|");
+      if (this.lastObservedSignature !== null && observedSig !== this.lastObservedSignature) {
+        this.touchActivity();
+      }
+      this.lastObservedSignature = observedSig;
+
+      const fetchedNow = Date.now();
+      const activityMs = this.lastActivityAtMs || fetchedNow;
+      ctx.lastActivityAt = localISO(activityMs);
+      ctx.lastActivityAtMs = activityMs;
+      ctx.updatedAt = localISO(activityMs);
+      ctx.updatedAtMs = activityMs;
+      ctx.fetchedAt = localISO(fetchedNow);
+
       return ctx;
     }
 
@@ -1049,6 +1137,7 @@ var ZoteroBridge = (() => {
     // ---- Navigation & quote highlighting ----
 
     async navigate(body) {
+      this.touchActivity();
       if (body.itemKey && !body.attachmentKey) {
         const libraryID = body.libraryID || Zotero.Libraries.userLibraryID;
         const item = Zotero.Items.getByLibraryAndKey(libraryID, String(body.itemKey).toUpperCase());
@@ -1610,6 +1699,11 @@ var ZoteroBridge = (() => {
       }
     }
 
+    async testPush() {
+      this.touchActivity();
+      return this.pushNow();
+    }
+
     // ---- Preferences pane ----
 
     registerPrefPane() {
@@ -1679,7 +1773,7 @@ var ZoteroBridge = (() => {
         saveAll();
         setStatus("Testing push (and sync file if set)...");
         try {
-          const res = await this.pushNow();
+          const res = await this.testPush();
           setStatus(`Test push result:\n${JSON.stringify(res, null, 2)}`);
         } catch (e) {
           setStatus(`Test push failed: ${e?.message || e}`);
