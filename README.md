@@ -4,6 +4,15 @@
 
 无 UI 的 Zotero 7+ 桥接插件（`Zotero Bridge`）与 4 工具通用 MCP Server（`zotero-bridge-mcp`），让任意支持 MCP 的 Agent 自动感知你当前正在看的文献、页码与划词（支持多设备自动跟随最近活跃端），并支持原文高亮跳转与插图笔记。文献检索、全文阅读与批注管理配合 `zotero-cli` 使用。
 
+### 与其他 Zotero AI 方案的区别
+
+| 方案类型 | 代表项目 | 特点 | 局限 |
+|---|---|---|---|
+| **外部库级 MCP** | `zotero-mcp`、`ZotSeek` 等 | 通过本地数据库 / API 提供完整的文献检索与读写工具 | 无法感知 Zotero 当前打开的 PDF、页码与未批注划词；挂几十个工具较占上下文 |
+| **Zotero 侧边栏插件** | `Zotero Agent`、Zotero GPT、PapersGPT 等 | 直接在 Zotero 侧边栏内对话，原生感知当前阅读页 | 绑定 Zotero 窄侧边栏界面，难以与外部 ADE（如 Codex、Claude Code、Cursor、Orca、T3 Code）或本地写作/代码工作区联动 |
+| **插件内嵌全套 MCP** | `cookjohn/zotero-mcp` 等 | 在插件内部暴露整套库读写 MCP | 主要面向单机本机场景，缺少跨设备推送与多端活跃仲裁 |
+| **本项目（`ltc-zotero-bridge`）** | `Zotero Bridge` + `zotero-bridge-mcp` + `zotero-cli` | 无 UI 插件 + 4 工具轻量 MCP 专注实时焦点、划词与原文高亮跳转，检索与批注配合 `zotero-cli`；支持远程 ADE + 本地 Zotero 跨设备阅读并自动跟随活跃端 | 不内置聊天界面，需配合支持 MCP 与 Shell 的外部 Agent 使用 |
+
 ## 前置依赖
 
 - **Zotero 7+**：在「设置 → 高级」勾选「允许此计算机上的其他应用程序与 Zotero 通信」。
