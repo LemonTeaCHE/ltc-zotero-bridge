@@ -1,62 +1,67 @@
 # Zotero Bridge
 
-## 简介
+English | [简体中文](./README.zh-CN.md)
 
-无 UI 的 Zotero 7+ 桥接插件（`Zotero Bridge`）与 4 工具通用 MCP Server（`zotero-bridge-mcp`），让任意支持 MCP 的 Agent 自动感知你当前正在看的文献、页码与划词（支持多设备自动跟随最近活跃端），并支持原文高亮跳转与插图笔记。文献检索、全文阅读与批注管理配合 `zotero-cli` 使用。
+## Overview
 
-### 与其他 Zotero AI 方案的区别
+A UI-less Zotero 7+ bridge plugin (`Zotero Bridge`) paired with a lightweight 4-tool MCP server (`zotero-bridge-mcp`). It lets any MCP-compatible agent automatically sense the paper, page number, and selected text you are currently reading (with multi-device support that automatically follows the most recently active device), and supports jumping to highlighted source passages and creating notes with embedded figures. Literature search, full-text reading, and annotation management are handled alongside `zotero-cli`.
 
-| 方案类型 | 代表项目 | 特点 | 局限 |
+### How It Compares to Other Zotero AI Solutions
+
+| Category | Representative Projects | Strengths | Limitations |
 |---|---|---|---|
-| **外部库级 MCP** | `zotero-mcp`、`ZotSeek` 等 | 通过本地数据库 / API 提供完整的文献检索与读写工具 | 无法感知 Zotero 当前打开的 PDF、页码与未批注划词；挂几十个工具较占上下文 |
-| **Zotero 侧边栏插件** | `Zotero Agent`、Zotero GPT、PapersGPT 等 | 直接在 Zotero 侧边栏内对话，原生感知当前阅读页 | 绑定 Zotero 窄侧边栏界面，难以与外部 ADE（如 Codex、Claude Code、Cursor、Orca、T3 Code）或本地写作/代码工作区联动 |
-| **插件内嵌全套 MCP** | `cookjohn/zotero-mcp` 等 | 在插件内部暴露整套库读写 MCP | 主要面向单机本机场景，缺少跨设备推送与多端活跃仲裁 |
-| **本项目（`ltc-zotero-bridge`）** | `Zotero Bridge` + `zotero-bridge-mcp` + `zotero-cli` | 无 UI 插件 + 4 工具轻量 MCP 专注实时焦点、划词与原文高亮跳转，检索与批注配合 `zotero-cli`；支持远程 ADE + 本地 Zotero 跨设备阅读并自动跟随活跃端 | 不内置聊天界面，需配合支持 MCP 与 Shell 的外部 Agent 使用 |
+| **External library-level MCP** | `zotero-mcp`, `ZotSeek`, etc. | Full literature search and read/write tools via the local database / API | Cannot sense the currently open PDF, page number, or unannotated text selection in Zotero; loading dozens of tools consumes significant context |
+| **Zotero sidebar plugins** | `Zotero Agent`, Zotero GPT, PapersGPT, etc. | Chat directly inside Zotero's sidebar with native awareness of the current reading page | Tied to Zotero's narrow sidebar UI, making it hard to integrate with external ADEs (such as Codex, Claude Code, Cursor, Orca, T3 Code) or local writing/coding workspaces |
+| **All-in-one embedded MCP** | `cookjohn/zotero-mcp`, etc. | Exposes a full library read/write MCP inside the plugin | Primarily designed for single-machine local use; lacks cross-device push and multi-device active-source arbitration |
+| **This project (`ltc-zotero-bridge`)** | `Zotero Bridge` + `zotero-bridge-mcp` + `zotero-cli` | UI-less plugin + lightweight 4-tool MCP focused on live focus, text selection, and source highlight navigation, paired with `zotero-cli` for search and annotations; supports cross-device reading between a remote ADE and local Zotero with automatic active-device following | No built-in chat UI; requires an external agent with MCP and shell support |
 
-## 前置依赖
+## Prerequisites
 
-- **Zotero 7+**：在「设置 → 高级」勾选「允许此计算机上的其他应用程序与 Zotero 通信」。
-- **Python 3.11+** 与 [`uv`](https://docs.astral.sh/uv/)。
-- **`zotero-cli`**（来自 [`zotero-mcp-server`](https://github.com/54yyyu/zotero-mcp)）：
+- **Zotero 7+**: In **Settings → Advanced**, check "Allow other applications on this computer to communicate with Zotero".
+- **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/).
+- **`zotero-cli`** (from [`zotero-mcp-server`](https://github.com/54yyyu/zotero-mcp)):
 
   ```bash
   uv tool install "zotero-mcp-server[pdf]"
   ```
 
-  本项目**只依赖其中的 `zotero-cli`**，其附带的外部 MCP 服务（`zotero-mcp serve`）**无需启用、可彻底关闭**；Agent 只需挂载本仓库自带的 `zotero-bridge-mcp`。
+  This project **only depends on `zotero-cli`** from that package. The bundled upstream MCP server (`zotero-mcp serve`) **does not need to be enabled and can remain completely turned off**; your agent only needs to mount this repository's `zotero-bridge-mcp`.
 
-  若需本地写入（批注/笔记/标签），首次执行一次 `zotero-mcp authorize-local`（一次性授权命令，不启动 MCP 服务）。
+  If you need local writes (annotations/notes/tags), run `zotero-mcp authorize-local` once beforehand (a one-time authorization command that does not start the MCP server).
 
-## 快速开始（本机使用）
+## Quick Start (Local Setup)
 
-### 复制给 Agent 一键配置
+### One-Click Setup via Agent
+
+Copy and paste the prompt below to your agent:
 
 ```text
-请先定位仓库 https://github.com/LemonTeaCHE/ltc-zotero-bridge.git，并完整阅读其中的 README.md。
-请按 README 的「快速开始（本机使用）」路径帮我完成本机安装，并在需要我手动操作时清晰引导我：
-1. 安装依赖与 `zotero-cli`（注意：只使用 `zotero-cli`，不要注册或挂载上游 MCP 服务），并按 README 配置好 `zotero-bridge-mcp` 与仓库内技能（必要时提醒我重启客户端）。
-2. 引导我在 Zotero 7+ 中开启本地 API，并安装仓库插件（xpi）。
-3. 按 README 验证插件健康检查，并调用 `zotero_get_live_context` 实测能读取我当前打开的文献与页码，通过后告诉我配置完成。
+First locate the repository https://github.com/LemonTeaCHE/ltc-zotero-bridge.git and read its README.md in full.
+Follow the "Quick Start (Local Setup)" section of the README to complete the local installation for me, and clearly guide me whenever manual steps are needed:
+1. Install the dependencies and `zotero-cli` (note: use only `zotero-cli`; do not register or mount the upstream MCP server), and configure `zotero-bridge-mcp` and the repository's skill as described in the README (remind me to restart the client if necessary).
+2. Guide me through enabling the local API in Zotero 7+ and installing the repository plugin (xpi).
+3. Verify the plugin health check as described in the README, and call `zotero_get_live_context` to confirm it can read my currently open paper and page number. Let me know once everything passes that setup is complete.
 ```
-### 手动安装
 
-1. **安装插件**
+### Manual Installation
 
-   在 Zotero 中打开「工具 → 插件 → 齿轮 → 从文件安装附加组件」，选择 `dist/zotero-bridge.xpi`。
-   终端执行 `curl http://127.0.0.1:23119/zotero-bridge/health`（Windows PowerShell 可用 `Invoke-RestMethod http://127.0.0.1:23119/zotero-bridge/health`），返回包含 `ok: true` 即生效（Zotero 11 本地服务器默认拦截浏览器直访）。
+1. **Install the plugin**
 
-2. **安装桥接 MCP**
+   In Zotero, go to **Tools → Add-ons → Gear icon → Install Add-on From File...** and select `dist/zotero-bridge.xpi`.
+   Run `curl http://127.0.0.1:23119/zotero-bridge/health` in a terminal (or `Invoke-RestMethod http://127.0.0.1:23119/zotero-bridge/health` in Windows PowerShell). A response containing `ok: true` means it is working (Zotero 11's local server blocks direct browser visits by default).
+
+2. **Install the bridge MCP**
 
    ```bash
    cd mcp-server && uv sync
    ```
 
-3. **在 Agent 中配置 `zotero-bridge-mcp`**
+3. **Configure `zotero-bridge-mcp` in your agent**
 
-   将下面配置加入客户端的 `mcpServers`（把 `command` 换成仓库实际路径；本机使用保持 `ZOTERO_BRIDGE_BIND: "off"`，不监听额外端口）：
+   Add the following configuration to your client's `mcpServers` (replace `command` with the actual path to your repository; for local use keep `ZOTERO_BRIDGE_BIND: "off"` so no extra port is listened on):
 
-   - Windows：`D:\path\to\ltc-zotero-bridge\mcp-server\.venv\Scripts\zotero-bridge-mcp.exe`
-   - macOS：`/path/to/ltc-zotero-bridge/mcp-server/.venv/bin/zotero-bridge-mcp`
+   - Windows: `D:\path\to\ltc-zotero-bridge\mcp-server\.venv\Scripts\zotero-bridge-mcp.exe`
+   - macOS: `/path/to/ltc-zotero-bridge/mcp-server/.venv/bin/zotero-bridge-mcp`
 
    ```json
    {
@@ -73,72 +78,75 @@
    }
    ```
 
-4. **安装技能**
+4. **Install the skill**
 
-   将 `skills/zotero-bridge` 复制到你的 Agent 技能目录。在仓库根目录执行一行命令：
+   Copy `skills/zotero-bridge` into your agent's skills directory. Run a one-liner from the repository root:
 
-   macOS / Linux：
+   macOS / Linux:
 
    ```bash
    mkdir -p ~/.agents/skills && cp -R skills/zotero-bridge ~/.agents/skills/
    ```
 
-   Windows PowerShell：`New-Item -ItemType Directory -Force "$HOME/.agents/skills" | Out-Null; Copy-Item -Recurse -Force skills/zotero-bridge "$HOME/.agents/skills/"`
+   Windows PowerShell: `New-Item -ItemType Directory -Force "$HOME/.agents/skills" | Out-Null; Copy-Item -Recurse -Force skills/zotero-bridge "$HOME/.agents/skills/"`
 
 
-## 跨设备同步（如 Mac 阅读 → Windows 宿主机）
+## Cross-Device Sync (e.g., Reading on Mac → Windows Host)
 
-应用场景：在通过 Codex 等官方应用程序，或 Orca、T3 Code 等第三方 ADE 远程控制另一台宿主机（如 Windows）的同时，又在当前本地电脑（如 Mac）的 Zotero 中阅读同步论文，让宿主机上的 Agent 自动实时感知你正在看哪篇、哪页及划选内容。
+Use case: You remotely control another host machine (such as a Windows PC) through official apps like Codex or third-party ADEs like Orca or T3 Code, while reading synced papers in Zotero on your current local machine (such as a Mac). The agent on the host machine automatically senses in real time which paper, page, and selected passage you are viewing.
 
-### 复制给 Agent 一键配置
+### One-Click Setup via Agent
+
+Copy and paste the prompt below to your agent:
 
 ```text
-请先定位仓库 https://github.com/LemonTeaCHE/ltc-zotero-bridge.git，并完整阅读其中的 README.md。
-请先判断你当前运行在【宿主机】还是【阅读端】（不确定就问我），按 README 的「跨设备同步」Tailscale 路径配置你这一侧（按需完成依赖、`zotero-cli`、MCP 与技能、接收端口/防火墙放行，只挂载 `zotero-bridge-mcp` 不挂载上游 MCP），需要另一端配合的步骤请明确告诉我。
-引导我完成两端 Tailscale 登录与网段代理绕过（直连），以及 Zotero 插件安装、本地 API 开启和推送设置，并点击 **Test Push** 确认成功。
-最后调用 `zotero_get_live_context(device="auto")` 实测能自动读取阅读端实时页码与划词（可让我翻页或选中一句话再验证一次），全部通过后告诉我跨设备链路已打通。
+First locate the repository https://github.com/LemonTeaCHE/ltc-zotero-bridge.git and read its README.md in full.
+First determine whether you are currently running on the [host machine] or the [reading device] (ask me if unsure), and configure your side following the Tailscale path in the "Cross-Device Sync" section of the README (install dependencies, `zotero-cli`, MCP, and skill as needed, and open the receiver port/firewall; mount only `zotero-bridge-mcp` and not the upstream MCP). Clearly tell me which steps require action on the other machine.
+Guide me through logging into Tailscale on both devices and bypassing proxy TUN for the Tailscale subnet (direct connection), as well as installing the Zotero plugin, enabling the local API, and configuring push settings, then clicking **Test Push** to confirm success.
+Finally, call `zotero_get_live_context(device="auto")` to verify that it automatically reads the live page number and text selection from the reading device (you can ask me to turn a page or select a sentence to test again). Once everything passes, tell me the cross-device pipeline is working.
 ```
-### 手动配置
 
-默认走 **Tailscale 直连推送**，3 步跑通：
+### Manual Setup
 
-1. **两端登录同一 Tailscale 账号**，记下宿主机的 Tailscale IP（`100.x.x.x`）。
-   若开启了代理 TUN（如 Clash/Mihomo），将 `100.64.0.0/10` 加入排除/直连规则。
+By default, **direct push over Tailscale** is used and takes 3 steps:
 
-2. **宿主机开启接收端口**：将 MCP 配置中的 `ZOTERO_BRIDGE_BIND` 改为 `"0.0.0.0:23125"`，重启 MCP 客户端生效。
-   并用管理员 PowerShell 放行防火墙 TCP `23125`：
+1. **Log both devices into the same Tailscale account**, and note the host machine's Tailscale IP (`100.x.x.x`).
+   If you use a proxy TUN mode (such as Clash/Mihomo), add `100.64.0.0/10` to its bypass/direct rules.
+
+2. **Enable the receiver port on the host machine**: Change `ZOTERO_BRIDGE_BIND` in the MCP config to `"0.0.0.0:23125"`, and restart the MCP client for it to take effect.
+   Then allow inbound TCP port `23125` through the firewall using an elevated PowerShell session:
 
    ```powershell
    New-NetFirewallRule -DisplayName "Zotero Bridge MCP Receiver" -Direction Inbound -Protocol TCP -LocalPort 23125 -Action Allow
    ```
 
-3. **阅读端填写推送**：在 Mac 的 Zotero 打开「设置 → Zotero Bridge」，填写三项：
-   - `Device name`：设备名，如 `Mac`
-   - `Remote push URL`：`http://<宿主机Tailscale-IP>:23125/context`
-   - `Remote Bearer token`：宿主机 `~/.zotero-bridge/token` 文件里的内容
+3. **Configure push on the reading device**: In Zotero on your Mac, open **Settings → Zotero Bridge** and fill in three fields:
+   - `Device name`: A device name, e.g., `Mac`
+   - `Remote push URL`: `http://<host-Tailscale-IP>:23125/context`
+   - `Remote Bearer token`: The contents of `~/.zotero-bridge/token` on the host machine
 
-   点 **Test Push**（会自动保存并去空格/去除多余 `Bearer ` 前缀），状态显示 `Connected` 即完成。之后 `device="auto"` 会按真实翻页/划词时间自动跟随当前活跃设备。
+   Click **Test Push** (this saves automatically and trims whitespace / strips any extra `Bearer ` prefix); it is ready once the status shows `Connected`. From then on, `device="auto"` automatically follows the currently active device based on real page-turn / text-selection timestamps.
 
-如不使用 Tailscale，也可按需改用 `relay/`（Cloudflare Worker 中继）或同步目录 JSON（插件 `Sync file path` + 宿主机环境变量 `ZOTERO_BRIDGE_SYNC_FILES`）。
+If you do not use Tailscale, you can instead use `relay/` (Cloudflare Worker relay) or a synced-directory JSON file (the plugin's `Sync file path` setting plus the host environment variable `ZOTERO_BRIDGE_SYNC_FILES`) as needed.
 
-## MCP 工具与开发命令
+## MCP Tools & Development Commands
 
-| 工具 | 说明 |
+| Tool | Description |
 |---|---|
-| `zotero_get_live_context` | 获取当前文献、页码、划词、选中批注与页面文本，支持 `device` 指定或自动跟随设备。 |
-| `zotero_navigate_quote` | 跳转到指定页码并精确高亮原文引文，返回 `zotero://` 链接。 |
-| `zotero_save_rich_note` | 创建富文本/Markdown 笔记，支持表格与 base64 PNG 插图。 |
-| `zotero_bridge_status` | 检查本地插件连通性、HTTP 接收器状态与已知设备。 |
+| `zotero_get_live_context` | Get the current paper, page number, text selection, selected annotations, and page text; supports specifying `device` or automatically following the active device. |
+| `zotero_navigate_quote` | Jump to a specific page and precisely highlight the quoted source text, returning a `zotero://` link. |
+| `zotero_save_rich_note` | Create rich-text/Markdown notes with support for tables and base64 PNG figures. |
+| `zotero_bridge_status` | Check local plugin connectivity, HTTP receiver status, and known devices. |
 
 ```bash
-# 打包插件，输出 dist/zotero-bridge.xpi
+# Package the plugin, outputting dist/zotero-bridge.xpi
 python plugin/build.py
 
-# 运行插件与中继测试
+# Run plugin and relay tests
 node tests/test_bridge_vm.js
 node tests/test_relay.mjs
 
-# 运行 MCP 测试与静态检查
+# Run MCP tests and static checks
 cd mcp-server && uv run --no-sync python -m unittest discover -s tests -v
 uvx ruff check mcp-server/src mcp-server/tests
 ```
